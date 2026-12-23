@@ -286,7 +286,13 @@ def main():
     ap.add_argument("--custom", help="ztop_custom.ini to apply after rwnx_settings.ini")
     ap.add_argument("--strict", action="store_true", help="refuse firmware builds not in the known list")
     ap.add_argument("-n", "--dry-run", action="store_true", help="extract and check, install nothing")
+    ap.add_argument("--check", metavar="FW_BIN", help="only validate an installed %s and report its build" % FW_NAME)
     a = ap.parse_args()
+
+    if a.check:
+        with open(a.check, "rb") as f:
+            check_fw(f.read(), a.strict)
+        return 0
 
     src = a.source
     if not src:
