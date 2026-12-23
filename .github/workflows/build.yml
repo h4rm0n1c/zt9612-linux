@@ -13,7 +13,7 @@ name: build
 # checks of the minimum / range claims and do not block a merge.
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -42,14 +42,35 @@ jobs:
           gcc --version | head -1
           ls -d /lib/modules/$(uname -r)/build
 
-      - name: Build the module
-        run: make -C driver modules
+      # Both variants must build without compiler warnings at W=1. The DEBUG=1 code
+      # (/dev/zt9612-N, the debugfs writers) is compiled out of the default
+      # build, so only this second build catches breakage in it.
+      - name: Build the module (default and DEBUG=1, W=1, no warnings)
+        run: |
+          set -o pipefail
+          for v in default debug; do
+            make -C driver clean >/dev/null
+            if [ "$v" = debug ]; then flags="DEBUG=1"; else flags=""; fi
+            # shellcheck disable=SC2086
+            make -C driver W=1 $flags modules 2>&1 | tee "build-$v.log"
+            if grep -E '(warning|error):' "build-$v.log"; then
+              echo "::error::$v build has compiler warnings"; exit 1
+            fi
+            cp driver/zt9612.ko "zt9612-$v.ko"
+          done
+          # the debug interfaces must exist only in the debug build
+          if ! grep -aqF 'zt9612-%d' zt9612-debug.ko; then
+            echo "::error::DEBUG=1 build has no debug device"; exit 1
+          fi
+          if grep -aqF 'zt9612-%d' zt9612-default.ko; then
+            echo "::error::default build contains the debug device"; exit 1
+          fi
 
       - name: Module info (license / version / alias / firmware)
         run: |
-          modinfo driver/zt9612.ko
-          modinfo driver/zt9612.ko | grep -q '^license: *GPL' || { echo "::error::MODULE_LICENSE is not GPL"; exit 1; }
-          modinfo driver/zt9612.ko | grep -q 'alias:.*350Bp9612' || { echo "::error::MODULE_DEVICE_TABLE has no effect (no 350B:9612 alias)"; exit 1; }
+          modinfo zt9612-default.ko
+          modinfo zt9612-default.ko | grep -q '^license: *GPL' || { echo "::error::MODULE_LICENSE is not GPL"; exit 1; }
+          modinfo zt9612-default.ko | grep -q 'alias:.*350Bp9612' || { echo "::error::MODULE_DEVICE_TABLE has no effect (no 350B:9612 alias)"; exit 1; }
 
   build-old-kernel:
     name: build (ubuntu-22.04, informational)

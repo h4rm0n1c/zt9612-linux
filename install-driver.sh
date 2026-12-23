@@ -161,7 +161,13 @@ if modprobe "$DRV_NAME" 2>/dev/null || insmod "$MODDESTDIR/$DRV_NAME.ko"; then
 	sleep 8
 	dmesg | tail -30
 	echo
-	echo "interface: $(ls /sys/class/net 2>/dev/null | grep -E '^(wlx|wlan)' | head -1 || echo 'none (see dmesg above; the name may follow the MAC address)')"
+	IFACE=
+	for n in /sys/class/net/*; do
+		[ "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" = "$DRV_NAME" ] || continue
+		IFACE=$(basename "$n")
+		break
+	done
+	echo "interface: ${IFACE:-none (see dmesg above)}"
 else
 	echo "load failed; please attach the dmesg above to an issue"
 fi

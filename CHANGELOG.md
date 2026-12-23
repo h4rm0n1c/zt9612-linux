@@ -53,6 +53,16 @@
     while it is open no longer frees the instance under it; its calls
     return `-ENODEV` and the instance is freed on the last close.
     `zt9612-devtest.py` takes `--dev`.
+  - CI: the blocking build now also builds `DEBUG=1`, both at `W=1` and
+    failing on any compiler warning (the debug-only code used to be
+    compiled nowhere in CI; the first run found a `-Wformat-truncation` in
+    the debug node name, fixed). shellcheck finds scripts by their `#!`
+    line, so `scripts/zt9612-firstplug` is checked, and warnings block.
+    The workflows also trigger on pushes to `master`.
+  - `collect-debug-info.sh` tested the exit status of `tail`, so the
+    `sudo -n dmesg` fallback and the "cannot read dmesg" note never ran;
+    `install-driver.sh` had the same pattern for its interface line and
+    now looks up the interface bound to the driver.
   - `install-driver.sh` is in English and installs the firmware with the
     fwcutter instead of checking one pinned hash; the cutter gained
     `--check FW_BIN`.

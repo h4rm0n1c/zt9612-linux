@@ -1,14 +1,20 @@
 name: shellcheck
 
+# Checks every shell script, found by its #! line rather than a .sh suffix
+# (scripts/zt9612-firstplug, run by the udev / systemd units, has none).
+# Warnings block: all scripts are warning-clean; style notes are informational.
 on:
   push:
-    branches: [main]
+    branches: [main, master]
     paths:
       - '**.sh'
+      - 'scripts/**'
       - '.github/workflows/shellcheck.yml'
   pull_request:
     paths:
       - '**.sh'
+      - 'scripts/**'
+      - '.github/workflows/shellcheck.yml'
   workflow_dispatch:
 
 permissions:
@@ -25,12 +31,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
 
-      - name: Error level (blocking)
+      - name: List the shell scripts
         run: |
-          find . -type f -name '*.sh' -not -path './.git/*' -print0 \
-            | xargs -0 -n1 shellcheck --severity=error
+          git ls-files -z | xargs -0 grep -lE '^#!.*/(env )?(ba|da)?sh( |$)' > scripts.list || true
+          cat scripts.list
+          test -s scripts.list || { echo "::error::no shell scripts found"; exit 1; }
 
-      - name: Warning level (informational)
-        run: |
-          find . -type f -name '*.sh' -not -path './.git/*' -print0 \
-            | xargs -0 -n1 shellcheck --severity=warning || true
+      - name: Warning level (blocking)
+        run: xargs -a scripts.list -d '\n' shellcheck --severity=warning
+
+      - name: Style level (informational)
+        run: xargs -a scripts.list -d '\n' shellcheck --severity=style || true

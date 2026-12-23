@@ -35,7 +35,10 @@ python ci/version_check.py    # after a version or README status change
 python ci/check_comments.py   # unclosed block comments that swallow code
 ```
 
-CI only builds and lints (`.github/workflows/`). There are no runtime tests:
+CI only builds and lints (`.github/workflows/`): the default and `DEBUG=1`
+builds at `W=1` must be warning-free, checkpatch ERROR blocks, and every
+shell script (found by its `#!` line) must be shellcheck warning-clean.
+There are no runtime tests:
 every behaviour change needs evidence from a real adapter (dmesg, `iw`,
 ping/iperf), and the commit must say what was tested and where.
 

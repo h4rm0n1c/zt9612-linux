@@ -29,7 +29,7 @@ name: docs
 #   python ci/check_comments.py
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 

@@ -57,7 +57,8 @@ collect "Interfaces" 'ip -br link 2>/dev/null; command -v iw >/dev/null && iw de
 collect "/dev/zt9612-N (make DEBUG=1 builds only)" 'ls -l /dev/zt9612-* 2>&1 || echo "(no /dev/zt9612-N)"'
 collect "Module parameters" 'for f in /sys/module/zt9612/parameters/*; do [ -e "$f" ] && printf "%s = %s\n" "$(basename "$f")" "$(cat "$f")"; done 2>/dev/null || echo "(module not loaded)"'
 collect "Secure Boot" 'command -v mokutil >/dev/null && mokutil --sb-state 2>&1 || echo "(mokutil not available)"'
-collect "dmesg (last 200 lines)" 'dmesg 2>/dev/null | tail -200 || sudo -n dmesg 2>/dev/null | tail -200 || echo "(cannot read dmesg: needs root or kernel.dmesg_restrict=0)"'
+# test dmesg itself, not the pipeline (tail always succeeds)
+collect "dmesg (last 200 lines)" 'if L=$(dmesg 2>/dev/null) || L=$(sudo -n dmesg 2>/dev/null); then printf "%s\n" "$L" | tail -200; else echo "(cannot read dmesg: needs root or kernel.dmesg_restrict=0)"; fi'
 
 section "Before posting"
 printf '%s\n' \

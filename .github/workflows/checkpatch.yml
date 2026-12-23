@@ -4,7 +4,7 @@ name: checkpatch
 # informational, but new code must not add any (see CONTRIBUTING.md).
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 

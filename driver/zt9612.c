@@ -158,7 +158,7 @@ struct zt_dev {
 	u32			rx_filter_or;	/* debugfs rx_filter_or: extra NXMAC bits */
 	u32			desc_dump;	/* debugfs: hex-dump the next N RX descriptors */
 	struct miscdevice	misc;	/* /dev/zt9612-N, N from zt_misc_ida */
-	char			misc_name[16];
+	char			misc_name[20];
 	int			misc_id;
 #endif
 	struct kref		ref;	/* probe + each open /dev/zt9612-N */
