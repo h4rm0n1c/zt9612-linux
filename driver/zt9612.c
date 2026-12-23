@@ -104,7 +104,8 @@
  * 表现为 TCP/TLS 大包完全不通（MTU 声明 1500，实际可用约 917）。
  * 现在按最坏情况给：2304(MSDU 上限) + 24(MAC 头) + 8(LLC/SNAP) + 8(CCMP) + 8(WLAN 头)。
  */
-#define ZT_RX_BUF_SIZE	2048		/* RX URB 缓冲：覆盖 ~1950 字节的帧 */
+/* fw uploads frames up to frmlen 0x2000 (rxl upload 0x610d7a82) + 8 hdr + 52 desc + 4 pad */
+#define ZT_RX_BUF_SIZE	(0x2000 + 0x100)
 #define ZT_RX_MAX_FRAME	2048		/* 单帧硬上限（超过按脏帧丢弃） */
 /*
  * 接口 MTU 上限。
@@ -620,6 +621,9 @@ struct zt_dev {
 	struct ieee80211_vif	*bcn_vif;
 	bool			bcn_on;
 	u32			tbtt_cnt, ackrep_cnt, bcn_cnt, rx_multi;
+	u32			rrm_cnt;		/* 0x0601 per-station statistics seen */
+	u16			tx_rate_cfg[10];	/* 0x0601 current TX rate per fw sta_idx */
+	unsigned long		tx_rate_when[10];
 	u32			rx_v_drop[4];
 	u32			rx_bcn_ours;
 	u32			bcnloss_cnt;	/* MM_CONNECTION_LOSS_IND seen */
@@ -637,7 +641,7 @@ struct zt_dev {
 	atomic_t		txe_inflight;	/* units submitted, not completed */
 	bool			txe_stopped;	/* mac80211 queues stopped by us */
 	u32			txe_xfers, txe_units, txe_multi, txe_err;	/* diag: beacons from 02:00:00:00:* */	/* fcs, decr_err, prot-but-unenc, bad decr_type */
-	/* indication fallbacks (ind_fallback): see zt_v_bcn_timer / zt_v_tx_meta */
+	/* beacon timer (fw_bcn) / host ids (ack_rep): see zt_v_bcn_timer / zt_v_tx_meta */
 	struct hrtimer		bcn_timer;
 	u16			bcn_int;	/* TU */
 	unsigned long		tbtt_last;	/* jiffies of the last MM_PRIMARY_TBTT_IND */
@@ -803,6 +807,8 @@ struct zt_dev {
 
 static void zt_v_bcn_work(struct work_struct *w);
 static void zt_v_bcn_arm(struct zt_dev *z, bool on);
+static void zt_v_bcn_drain(struct zt_dev *z, struct ieee80211_vif *vif);
+static void zt_v_rrm_stat(struct zt_dev *z, const u8 *p, int len);
 static enum hrtimer_restart zt_v_bcn_timer(struct hrtimer *t);
 
 /*
@@ -853,8 +859,10 @@ static int zt_scan_setup(struct zt_dev *z);
 	(NXMAC_ACCEPT_QOS_NULL | NXMAC_ACCEPT_Q_DATA | NXMAC_ACCEPT_DATA |	\
 	 NXMAC_ACCEPT_OTHER_MGMT | NXMAC_ACCEPT_MY_UNICAST |		\
 	 NXMAC_ACCEPT_BROADCAST | NXMAC_ACCEPT_BEACON | NXMAC_ACCEPT_PROBE_RESP)	/* 0x15008688 */
+/* no FIF_FCSFAIL/PLCPFAIL: ACCEPT_ERROR_FRAMES (bit 5) hits a fatal fw assert
+ * in the single-buffer upload path (0x610d7b60) -- the 0x7ffffffc crash */
 #define ZT_SUPPORTED_FILTERS						\
-	(FIF_ALLMULTI | FIF_FCSFAIL | FIF_PLCPFAIL | FIF_BCN_PRBRESP_PROMISC |	\
+	(FIF_ALLMULTI | FIF_BCN_PRBRESP_PROMISC |			\
 	 FIF_CONTROL | FIF_OTHER_BSS | FIF_PSPOLL | FIF_PROBE_REQ)
 
 static u32 zt_rx_filter(unsigned int fif)
@@ -863,12 +871,13 @@ static u32 zt_rx_filter(unsigned int fif)
 
 	if (fif & FIF_ALLMULTI)
 		f |= NXMAC_ACCEPT_MULTICAST;
-	if (fif & (FIF_FCSFAIL | FIF_PLCPFAIL))
-		f |= NXMAC_ACCEPT_ERROR_FRAMES;
 	if (fif & (FIF_BCN_PRBRESP_PROMISC | FIF_OTHER_BSS))
 		f |= NXMAC_ACCEPT_OTHER_BSSID;
+	/* control frames are almost all addressed to others: they also need
+	 * ACCEPT_UNICAST (bit 6) and, for unsolicited BA, ACCEPT_NOT_EXPECTED_BA
+	 * (bit 12) -- both in the fw's own monitor filter 0x7fffffde */
 	if (fif & FIF_CONTROL)
-		f |= NXMAC_ACCEPT_CONTROL;
+		f |= NXMAC_ACCEPT_CONTROL | BIT(6) | BIT(12);
 	if (fif & FIF_PSPOLL)
 		f |= NXMAC_ACCEPT_PS_POLL;
 	if (fif & FIF_PROBE_REQ)
@@ -2270,7 +2279,7 @@ static ssize_t zt_dbg_hist_read(struct file *f, char __user *ub, size_t n, loff_
 	for (i = 0; i < 2048 && l < 8100; i++)
 		if (z->ipc_hist[i])
 			l += scnprintf(b + l, 8192 - l, "0x%04x %u\n",
-				       (i >> 8) << 10 | (i & 0xff), z->ipc_hist[i]);
+				       i, z->ipc_hist[i]);
 	r = simple_read_from_buffer(ub, n, pos, b, l);
 	kfree(b);
 	return r;
@@ -2432,24 +2441,32 @@ struct zt_txmeta {
 
 static bool vendor_ctl;		/* defined with its module_param further down */
 /*
- * Measured on two ZT9612U (2026-12-23): with a host sequence matching the vendor's
- * ztop path message-for-message (re-tbtt-enable.md), this firmware never sends
- * MM_PRIMARY_TBTT_IND (0x002c) or MM_ACK_REPORT_IND (0x0083), and holds frames on
- * the beacon queue (4). Until it does, ind_fallback (default 1):
- *  - gives no host id, so status is reported at USB completion as ACKed --
- *    the vendor's own no-host-id path (FUN_14000a378 -> FUN_14000a070);
- *  - pushes beacons from a host timer at the beacon interval on the mgmt queue (5).
- * Each switches back to the vendor path the first time the indication is seen.
+ * From the firmware itself (descrambled zt9612_fw.bin, re-firmware.md, re-fw-*.md):
+ *  - it has no TBTT indication: it beacons on its own TBTT interrupt from a
+ *    template, installed from a beacon-queue (4) frame (txl_cntrl_push
+ *    0x610d1d80) once the AP vif is active, and only while SCAN_STATE (0x0104)
+ *    is 0 and the MM task is not idle. fw_bcn=1 (default) uses that; the host
+ *    re-pushes the template when mac80211 changes it and sends TIM via 0x0042.
+ *    fw_bcn=0 keeps the old host timer that sends beacons as mgmt frames (q 5).
+ *  - frames with a host id (desc +0x06) come back in 0x0211 {n; {id, acked}}
+ *    (A-MPDU members excepted); ack_rep=1 (default) asks for that, frames
+ *    without an id are reported at USB completion (vendor FUN_14000a070).
  */
+static int fw_bcn = 1;
+module_param(fw_bcn, int, 0644);
+MODULE_PARM_DESC(fw_bcn, "1 = firmware transmits beacons from the template (default); 0 = host timer sends them as mgmt frames");
+static int ack_rep = 1;
+module_param(ack_rep, int, 0644);
+MODULE_PARM_DESC(ack_rep, "request firmware ACK reports (0x0211) for non-aggregated mgmt/null frames (default 1)");
+static int scan_end = 1;
+module_param(scan_end, int, 0644);
+MODULE_PARM_DESC(scan_end, "send SCAN_STATE 0x0104{0} after a scan / the pre-TX sequence, as the vendor's sw_scan_complete does (default 1); fw beacons stop while it is 1");
 static int rx_urbs = 16;
 module_param(rx_urbs, int, 0444);
 MODULE_PARM_DESC(rx_urbs, "bulk-IN reads kept in flight (vendor pool 0x180; default 16, max 64)");
 static int v_async = 1;
 module_param(v_async, int, 0444);
 MODULE_PARM_DESC(v_async, "vendor TX engine: async bulk transfers, up to 8 MPDUs packed per transfer (FUN_140030a04); 0 = one synchronous transfer per frame");
-static int ind_fallback = 1;
-module_param(ind_fallback, int, 0644);
-MODULE_PARM_DESC(ind_fallback, "host-side TX-status/beacon timing while the firmware sends no ACK/TBTT indications (default 1)");
 static int rx_prot_log;
 module_param(rx_prot_log, int, 0644);
 static int ipc_log;
@@ -3294,7 +3311,7 @@ static void zt_note_msg(struct zt_dev *z, const u8 *frame, int len)
 	if (get_unaligned_le16(frame + 6) != T_IPC)
 		return;
 	id = get_unaligned_le16(frame + 8);
-	z->ipc_hist[((id >> 10) & 7) << 8 | (id & 0xff)]++;
+	z->ipc_hist[((id >> 8) & 7) << 8 | (id & 0xff)]++;	/* fw: task = id >> 8 */
 	if (ipc_log > 0 && id != 0x0011 && id != 0x0023) {
 		ipc_log--;
 		dev_info(&z->intf->dev, "ipc %#06x len %d: %*phN\n", id, len,
@@ -3356,7 +3373,9 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 	if (hlen <= off || 8 + hlen > len)
 		return;
 	flen = hlen - off;
-	if (flen < 24 || flen > 2304)
+	/* fw strips the FCS: ACK/CTS arrive as 10 bytes, RTS 16, BAR 20 (re-fw-rx.md) */
+	if (flen < 10 || flen > 0x2000 ||
+	    (flen < 24 && (get_unaligned_le16(buf + 8 + off) & 0x000c) != 0x0004))
 		return;
 	payload = buf + 8 + off;
 
@@ -3712,14 +3731,15 @@ static void zt_rx_complete(struct urb *urb)
 		if (vendor_ctl && ftype == 0x0100 && len >= 16) {
 			u16 mid = get_unaligned_le16(rxb + 8);
 
-			if (mid == 0x002c) {		/* MM_PRIMARY_TBTT_IND */
-				z->tbtt_cnt++;
-				z->tbtt_last = jiffies;
-				if (READ_ONCE(z->bcn_on))
-					schedule_work(&z->bcn_work);
-				goto resubmit;
-			}
-			if (mid == 0x0043) {		/* MM_CONNECTION_LOSS_IND, params { u8 vif } */
+			/*
+			 * This firmware's own ids (fw handler table, re-fw-msgs.md), not the
+			 * upstream rwnx names the Windows tables carry: it has no TBTT
+			 * indication (it beacons itself), 0x0201 is connection loss (beacon
+			 * timer 0x610d9608: >100 missed beacons, or a failed PS null frame),
+			 * 0x0211 the ACK report (txl_cfm 0x610d1452), 0x0601 the 1 s
+			 * per-station statistics with the current TX rate (0x610ec7ec).
+			 */
+			if (mid == 0x0201) {		/* connection loss, params { u8 vif } */
 				struct zt_v_bl bl = { .idx = rxb[16] };
 
 				z->bcnloss_cnt++;
@@ -3727,7 +3747,11 @@ static void zt_rx_complete(struct urb *urb)
 					IEEE80211_IFACE_ITER_NORMAL, zt_v_bcn_loss_iter, &bl);
 				goto resubmit;
 			}
-			if (mid == 0x0083) {		/* MM_ACK_REPORT_IND */
+			if (mid == 0x0601) {
+				zt_v_rrm_stat(z, rxb + 16, len - 16);
+				goto resubmit;
+			}
+			if (mid == 0x0211) {		/* ACK report {n; n x {host id, acked}} */
 				zt_v_ack_report(z, rxb + 16, len - 16);
 				goto resubmit;
 			}
@@ -4408,6 +4432,88 @@ static int zt_v_mac_set_rts(struct ieee80211_hw *hw, int radio_idx, u32 value)
 }
 
 /* ztop_ops_sta_rc_update (FUN_1400014e0): only BW/NSS changes, sta->bandwidth + rx_nss */
+/*
+ * 0x0601, sent by the firmware every second while a station exists
+ * (0x610ec7ec): [0] n, MAC/MIB counters, then at +0x69 n x {u8 sta_idx; u8 0;
+ * u16 rate_config; u32 0}, rate_config being what rate control is using now.
+ * The Windows driver reads the same layout (as its 0x0423, FUN_140015240).
+ */
+static void zt_v_rrm_stat(struct zt_dev *z, const u8 *p, int len)
+{
+	int i, n = len >= 1 ? p[0] : 0;
+
+	z->rrm_cnt++;
+	for (i = 0; i < n && 0x69 + 8 * i + 4 <= len; i++) {
+		u8 idx = p[0x69 + 8 * i];
+
+		if (idx >= ARRAY_SIZE(z->tx_rate_cfg))
+			continue;
+		WRITE_ONCE(z->tx_rate_cfg[idx], get_unaligned_le16(p + 0x69 + 8 * i + 2));
+		WRITE_ONCE(z->tx_rate_when[idx], jiffies);
+	}
+}
+
+/*
+ * rate_config as the vendor decodes it (FUN_140015168): format [13:11]
+ * (0/1 legacy, 2/3 HT, 4 VHT, 5 HE-SU, 6 HE-MU, 7 HE-ER), bw [8:7], gi [10:9];
+ * VHT/HE: nss-1 [6:4], mcs [3:0]; HT: MCS index [4:0]; legacy: index [6:0]
+ * (0-3 DSSS/CCK, 4-11 OFDM).
+ */
+static bool zt_v_rate_info(u16 rc, struct rate_info *ri)
+{
+	static const u16 leg[12] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
+	static const u8 bw[4] = { RATE_INFO_BW_20, RATE_INFO_BW_40, RATE_INFO_BW_80, RATE_INFO_BW_160 };
+	u8 fmt = (rc >> 11) & 7, gi = (rc >> 9) & 3;
+
+	memset(ri, 0, sizeof(*ri));
+	ri->bw = bw[(rc >> 7) & 3];
+	switch (fmt) {
+	case 0:
+	case 1:
+		if ((rc & 0x7f) >= ARRAY_SIZE(leg))
+			return false;
+		ri->legacy = leg[rc & 0x7f];
+		ri->bw = RATE_INFO_BW_20;
+		break;
+	case 2:
+	case 3:
+		ri->flags = RATE_INFO_FLAGS_MCS;
+		ri->mcs = rc & 0x1f;
+		if (gi)
+			ri->flags |= RATE_INFO_FLAGS_SHORT_GI;
+		break;
+	case 4:
+		ri->flags = RATE_INFO_FLAGS_VHT_MCS;
+		ri->mcs = rc & 0xf;
+		ri->nss = ((rc >> 4) & 7) + 1;
+		if (gi)
+			ri->flags |= RATE_INFO_FLAGS_SHORT_GI;
+		break;
+	default:
+		ri->flags = RATE_INFO_FLAGS_HE_MCS;
+		ri->mcs = rc & 0xf;
+		ri->nss = ((rc >> 4) & 7) + 1;
+		ri->he_gi = gi > 2 ? NL80211_RATE_INFO_HE_GI_3_2 : gi;
+		ri->he_dcm = !!(rc & BIT(14));
+		break;
+	}
+	return true;
+}
+
+static void zt_v_mac_sta_statistics(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+				    struct ieee80211_sta *sta, struct station_info *si)
+{
+	struct zt_dev *z = *(struct zt_dev **)hw->priv;
+	struct zt_sta *zs = zt_sta(sta);
+	u8 idx = zs->sta_idx;
+
+	if (!zs->valid || idx >= ARRAY_SIZE(z->tx_rate_cfg) || !READ_ONCE(z->tx_rate_when[idx]) ||
+	    time_after(jiffies, READ_ONCE(z->tx_rate_when[idx]) + 3 * HZ))
+		return;
+	if (zt_v_rate_info(READ_ONCE(z->tx_rate_cfg[idx]), &si->txrate))
+		si->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+}
+
 static void zt_v_mac_sta_rc_update(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 				   struct ieee80211_sta *sta, u32 changed)
 {
@@ -4728,7 +4834,8 @@ static void zt_v_tx_meta(struct zt_dev *z, struct ieee80211_sta *sta, struct sk_
 		m.fl |= ZT_TXF_NOCCK;
 	m.w18 = (sta && zt_sta(sta)->valid && sta->deflink.vht_cap.vht_supported) ?
 		(u32)zt_sta(sta)->paid_gid << 16 : 0x003f0000;
-	if (!(m.fl & ZT_TXF_NOACK) && (!ind_fallback || z->ackrep_cnt) &&
+	/* the fw reports host-id frames in 0x0211 unless they go out in an A-MPDU */
+	if (!(m.fl & (ZT_TXF_NOACK | ZT_TXF_AMPDU)) && ack_rep &&
 	    (((fc & 0x0c) == 0x08 && (fc & 0x40)) ||			/* (QoS) null */
 	     ((fc & 0x0c) == 0 && (fc & 0xf0) != 0x40 && (fc & 0xf0) != 0x50)))
 		m.hid = zt_v_hid_get(z, skb);
@@ -5265,6 +5372,11 @@ static int zt_mac_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	else
 		dev_info(&z->intf->dev, "config: 信道 -> %u MHz w%d c1 %u\n", freq,
 			 hw->conf.chandef.width, hw->conf.chandef.center_freq1);
+	if (tx_prep && scan_end) {
+		u8 v = 0;	/* the replayed sequence ends in 0x0104{1}: close it */
+
+		zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000);
+	}
 	mutex_unlock(&z->lock);
 idle:
 	/* rwnx_ops_config (Windows FUN_140001c20): IEEE80211_CONF_CHANGE_IDLE ->
@@ -5491,6 +5603,11 @@ static void zt_scan_work(struct work_struct *w)
 		u8 v = 1;
 
 		zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000);	/* 回到 idle */
+	}
+	if (scan_end && READ_ONCE(z->alive)) {
+		u8 v = 0;	/* vendor sw_scan_complete: 0x0104{0}; fw beacons stop while 1 */
+
+		zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000);
 	}
 out:
 	WRITE_ONCE(z->scan_active, false);
@@ -5791,8 +5908,8 @@ static int zt_v_set_power(struct zt_dev *z, struct zt_vif *zv, s8 power)
 	int ret = zt_v_msg(z, 0x002c, b, 2, true, r, 2, &rl);
 
 	if (!ret) {
-		zv->txpower_idx = r[1];	/* vendor: vif+0x362 = cfm[1], +0x363 = cfm[0] */
-		zv->txpower = r[0];
+		zv->txpower_idx = r[0];	/* fw 0x610dfa02: cfm {u8 hw_pwr_idx; s8 dBm} */
+		zv->txpower = r[1];
 	}
 	return ret;
 }
@@ -6310,6 +6427,13 @@ static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif 
 	if (changed & BSS_CHANGED_BEACON_ENABLED) {
 		if (zt_v_set_vif_state(z, v, info->enable_beacon, 0))
 			goto out;
+		if (info->enable_beacon && fw_bcn) {
+			u8 b = 0;
+
+			/* fw beacons need MM not idle and SCAN_STATE 0 (mm_tbtt_evt) */
+			zt_cmd_fifo(z, 0x0022, &b, 1, 0x0023, 1000);
+			zt_cmd_fifo(z, 0x0104, &b, 1, 0x0105, 1000);
+		}
 		WRITE_ONCE(z->bcn_vif, info->enable_beacon ? vif : NULL);
 		WRITE_ONCE(z->bcn_on, info->enable_beacon);
 		z->bcn_int = info->beacon_int;
@@ -6351,7 +6475,8 @@ static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif 
 		for (i = 0; i < c.n; i++)
 			zt_v_sta_rc_update(z, v, c.idx[i], bw);
 	}
-	if (changed & BSS_CHANGED_CQM)
+	/* fatal firmware assert on a non-STA vif (CFG_RSSI handler) */
+	if ((changed & BSS_CHANGED_CQM) && vif->type == NL80211_IFTYPE_STATION)
 		if (zt_v_cfg_rssi(z, v, info->cqm_rssi_thold, info->cqm_rssi_hyst))
 			goto out;
 	if (changed & BSS_CHANGED_HE_BSS_COLOR)
@@ -6361,13 +6486,10 @@ out:
 	mutex_unlock(&z->lock);
 }
 
-/* no TBTT for 3 beacon intervals: the host times the beacons (ind_fallback) */
+/* fw_bcn=0: the host times the beacons and sends them as mgmt frames */
 static bool zt_v_bcn_fallback(struct zt_dev *z)
 {
-	unsigned int tu = z->bcn_int ? z->bcn_int : 100;
-
-	return ind_fallback &&
-	       (!z->tbtt_cnt || time_after(jiffies, z->tbtt_last + usecs_to_jiffies(3 * tu * 1024)));
+	return !fw_bcn;
 }
 
 static enum hrtimer_restart zt_v_bcn_timer(struct hrtimer *t)
@@ -6377,8 +6499,7 @@ static enum hrtimer_restart zt_v_bcn_timer(struct hrtimer *t)
 
 	if (!READ_ONCE(z->bcn_on) || !READ_ONCE(z->alive))
 		return HRTIMER_NORESTART;
-	if (zt_v_bcn_fallback(z))
-		schedule_work(&z->bcn_work);
+	schedule_work(&z->bcn_work);
 	hrtimer_forward_now(t, ns_to_ktime((u64)tu * 1024 * 1000));
 	return HRTIMER_RESTART;
 }
@@ -6387,7 +6508,8 @@ static void zt_v_bcn_arm(struct zt_dev *z, bool on)
 {
 	unsigned int tu = z->bcn_int ? z->bcn_int : 100;
 
-	if (on && ind_fallback)
+	/* fw_bcn: the timer only releases buffered BC/MC once per beacon interval */
+	if (on)
 		hrtimer_start(&z->bcn_timer, ns_to_ktime((u64)tu * 1024 * 1000), HRTIMER_MODE_REL);
 	else
 		hrtimer_cancel(&z->bcn_timer);
@@ -6415,8 +6537,18 @@ static void zt_v_push_beacon(struct zt_dev *z, struct ieee80211_vif *vif, bool d
 	else
 		z->bcn_cnt++;
 	dev_kfree_skb_any(skb);
-	if (!drain)
-		return;
+	if (drain)
+		zt_v_bcn_drain(z, vif);
+}
+
+/*
+ * Buffered BC/MC and CSA completion. The firmware tells the host nothing about
+ * DTIM (its after-DTIM hooks are empty), so this runs once per beacon interval.
+ */
+static void zt_v_bcn_drain(struct zt_dev *z, struct ieee80211_vif *vif)
+{
+	struct sk_buff *skb;
+
 	while ((skb = ieee80211_get_buffered_bc(z->hw, vif))) {
 		skb_set_queue_mapping(skb, IEEE80211_AC_VO);
 		zt_mac_tx(z->hw, NULL, skb);
@@ -6431,13 +6563,17 @@ static void zt_v_tx_beacon(struct zt_dev *z, struct ieee80211_vif *vif)
 	zt_v_push_beacon(z, vif, false);
 }
 
-/* MM_PRIMARY_TBTT_IND: every TBTT, for the beaconing vif */
+/* once per beacon interval: host beacon (fw_bcn=0), then the buffered BC/MC */
 static void zt_v_bcn_work(struct work_struct *w)
 {
 	struct zt_dev *z = container_of(w, struct zt_dev, bcn_work);
 	struct ieee80211_vif *vif = READ_ONCE(z->bcn_vif);
 
-	if (READ_ONCE(z->bcn_on) && vif && READ_ONCE(z->alive))
+	if (!READ_ONCE(z->bcn_on) || !vif || !READ_ONCE(z->alive))
+		return;
+	if (fw_bcn)
+		zt_v_bcn_drain(z, vif);
+	else
 		zt_v_push_beacon(z, vif, true);
 }
 
@@ -6461,6 +6597,7 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.sta_add = zt_v_mac_sta_add,
 	.sta_remove = zt_v_mac_sta_remove,
 	.sta_rc_update = zt_v_mac_sta_rc_update,
+	.sta_statistics = zt_v_mac_sta_statistics,
 	.set_rts_threshold = zt_v_mac_set_rts,
 	.set_tim = zt_v_mac_set_tim,
 	.conf_tx = zt_v_mac_conf_tx,
