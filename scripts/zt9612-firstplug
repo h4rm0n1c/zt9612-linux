@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# zt9612-firstplug /dev/srN: refresh the firmware from the adapter's own disc,
+# then eject it so the adapter re-enumerates in Wi-Fi mode (350b:9612).
+# A firmware failure is logged but does not block the switch: an already
+# installed firmware still works.
+dev=${1:?usage: zt9612-firstplug /dev/srN}
+here=$(dirname "$(readlink -f "$0")")
+cutter=$here/zt9612-fwcutter
+[ -x "$cutter" ] || cutter=$(command -v zt9612-fwcutter)
+if [ -n "$cutter" ]; then
+    "$cutter" "$dev" || echo "zt9612-firstplug: firmware extraction failed, keeping what is installed" >&2
+else
+    echo "zt9612-firstplug: zt9612-fwcutter not found" >&2
+fi
+# eject can report an error because the disc disappears mid-command; only fall
+# back to usb_modeswitch if the disc is really still there
+eject "$dev" 2>/dev/null
+sleep 2
+if [ -b "$dev" ] && command -v usb_modeswitch >/dev/null 2>&1; then
+    usb_modeswitch -K -W -v 350b -p f179
+fi
+exit 0

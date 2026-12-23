@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Installed by scripts/setup-mode-switch.sh as /etc/udev/rules.d/99-zt9612.rules
+#
+# When the ZT9612U appears in driver-disc mode (USB 350b:f179), start
+# zt9612-firstplug@<sr device>: it installs the firmware from the disc
+# (zt9612-fwcutter) and then ejects the disc, which switches the adapter to
+# Wi-Fi mode (350b:9612). The firmware must be read first: after the eject
+# the disc is gone and the chip only waits a few seconds for its firmware.
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sr[0-9]*", ATTRS{idVendor}=="350b", ATTRS{idProduct}=="f179", TAG+="systemd", ENV{SYSTEMD_WANTS}+="zt9612-firstplug@%k.service"

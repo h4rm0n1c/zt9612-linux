@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=ZT9612U: install firmware from the adapter's disc, then switch it to Wi-Fi mode (%I)
+BindsTo=dev-%i.device
+After=dev-%i.device
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/zt9612/zt9612-firstplug /dev/%I
