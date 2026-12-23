@@ -747,6 +747,7 @@ struct zt_dev {
 	u32			rx_filter;	/* MM_SET_FILTER value, rwnx_send_set_filter formula */
 	u32			rx_filter_or;	/* debugfs rx_filter_or: extra NXMAC bits (experiments) */
 	unsigned int		fif_last;
+	u32			desc_dump;	/* debugfs: hex-dump the next N RX descriptors */
 	u8			fw_vif_type;	/* firmware VIF type of instance fw_vif_inst (0 = STA) */
 	u8			fw_vif_inst;
 	bool			fw_vif_valid;
@@ -2180,6 +2181,7 @@ static void zt_dbg_init(struct zt_dev *z)
 		return;
 	debugfs_create_file("tx_raw", 0200, zt_dbg_root, z, &zt_dbg_tx_fops);
 	debugfs_create_file("rx_filter_or", 0600, zt_dbg_root, z, &zt_dbg_filter_fops);
+	debugfs_create_u32("desc_dump", 0600, zt_dbg_root, &z->desc_dump);
 	debugfs_create_u32("tx_frames", 0400, zt_dbg_root, (u32 *)&z->tx_frames);
 	/* r34：TXQ 唤醒链路计数（wake 回调次数 / tx_work 运行次数） */
 	debugfs_create_ulong("txq_wakes", 0400, zt_dbg_root, &z->txq_wakes);
@@ -3046,14 +3048,72 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 	 *   +0x28  band（0 = 2.4 GHz，1 = 5 GHz）
 	 *   +0x2A  u16 中心频率 MHz（真实接收信道：切信道后有最长 ~22 ms 延迟）
 	 */
-	rssi = (s8)d[0x0E];
-	if (rssi < -95 || rssi > -20) {	/* 合理性兜底：越界时退回旧行为 */
-		rssi = -50;
-		z->rx_rssi_fb++;
+	if (READ_ONCE(z->desc_dump)) {
+		z->desc_dump--;
+		dev_info(&z->intf->dev, "rxd t%u fc %04x len %d sa %pM a1 %pM\n", type,
+			 get_unaligned_le16(payload), flen, payload + 10, payload + 4);
+		print_hex_dump(KERN_INFO, "rxd ", DUMP_PREFIX_OFFSET, 16, 1, d, 48, false);
 	}
-	st->signal = rssi;
-	st->chains = BIT(0);
-	st->chain_signal[0] = rssi;
+	/*
+	 * rwnx rx_vector_1 at +0x0C, decoded as the vendor does
+	 * (usbwifi_ndis650.sys FUN_14000b730): v[0] format(3:0) bw(6:4) pre(7),
+	 * v[1] antenna set, v[2] rssi_leg, v[3..4] leg_length/leg_rate, v[5] rssi1,
+	 * v[6..7] HT flags/MCS, v[9] VHT MCS/NSS, v[12] HE MCS/NSS.
+	 */
+	{
+		static const s8 legrates_lut[16] = {
+			0, 1, 2, 3, -1, -1, -1, -1, 10, 8, 6, 4, 11, 9, 7, 5 };
+		const u8 *v = d + 0x0c;
+		u8 fmt = v[0] & 0xf, bw = (v[0] >> 4) & 7;
+		int c, n = 0;
+
+		switch (fmt) {
+		case 0: case 1:	/* NON-HT, NON-HT-DUP-OFDM */
+			st->encoding = RX_ENC_LEGACY;
+			st->rate_idx = max_t(int, legrates_lut[v[4] >> 4], 0);
+			if (!(v[0] & 0x80))
+				st->enc_flags |= RX_ENC_FLAG_SHORTPRE;
+			break;
+		case 2: case 3:	/* HT-MF, HT-GF */
+			st->encoding = RX_ENC_HT;
+			st->rate_idx = v[7] & 0x7f;
+			if (fmt == 3)
+				st->enc_flags |= RX_ENC_FLAG_HT_GF;
+			if (v[6] & 0x04)
+				st->enc_flags |= RX_ENC_FLAG_SHORT_GI;
+			if (v[7] & 0x80)
+				st->enc_flags |= RX_ENC_FLAG_LDPC;
+			break;
+		case 4:		/* VHT */
+			st->encoding = RX_ENC_VHT;
+			st->rate_idx = v[9] & 0xf;
+			st->nss = ((v[9] >> 4) & 7) + 1;
+			if (v[6] & 0x04)
+				st->enc_flags |= RX_ENC_FLAG_SHORT_GI;
+			if (v[9] & 0x80)
+				st->enc_flags |= RX_ENC_FLAG_LDPC;
+			break;
+		default:	/* HE SU/MU/ER/TB */
+			st->encoding = RX_ENC_HE;
+			st->rate_idx = v[12] & 0xf;
+			st->nss = ((v[12] >> 4) & 7) + 1;
+			if (v[12] & 0x80)
+				st->enc_flags |= RX_ENC_FLAG_LDPC;
+			break;
+		}
+		st->bw = bw == 1 ? RATE_INFO_BW_40 : bw == 2 ? RATE_INFO_BW_80 :
+			 bw == 3 ? RATE_INFO_BW_160 : RATE_INFO_BW_20;
+		rssi = (s8)v[5];
+		st->chains = v[1] & 0xf;
+		for (c = 0; c < 4; c++)
+			if (st->chains & BIT(c)) {
+				st->chain_signal[c] = rssi;
+				n++;
+			}
+		if (!n)
+			z->rx_rssi_fb++;	/* vendor: "rxvect error!!! nb_chain = 0" */
+		st->signal = rssi;
+	}
 
 	freq = get_unaligned_le16(d + 0x2A);
 	if (freq > 2500)
@@ -3074,6 +3134,9 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 	}
 	st->freq = freq;
 	st->band = chan ? chan->band : NL80211_BAND_2GHZ;
+	/* vendor: legacy index is into the 12-rate table; 5 GHz bands start at OFDM */
+	if (st->encoding == RX_ENC_LEGACY && st->band == NL80211_BAND_5GHZ)
+		st->rate_idx = max_t(int, st->rate_idx - 4, 0);
 	ieee80211_rx_irqsafe(z->hw, skb);
 }
 
@@ -3454,11 +3517,21 @@ static struct ieee80211_channel zt_ch_2ghz[] = {
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2484, .hw_value = 14, .max_power = 20 },
 };
 
+/* rwnx_ratetable, as the vendor driver's .data 0x1400ecdd0: 12 rates, short
+ * preamble on 2/5.5/11, hw_value = rate index; 5 GHz uses the OFDM tail. */
 static struct ieee80211_rate zt_rates_2ghz[] = {
 	{ .bitrate = 10,  .hw_value = 0 },
-	{ .bitrate = 20,  .hw_value = 1 },
-	{ .bitrate = 55,  .hw_value = 2 },
-	{ .bitrate = 110, .hw_value = 3 },
+	{ .bitrate = 20,  .hw_value = 1, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
+	{ .bitrate = 55,  .hw_value = 2, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
+	{ .bitrate = 110, .hw_value = 3, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
+	{ .bitrate = 60,  .hw_value = 4 },
+	{ .bitrate = 90,  .hw_value = 5 },
+	{ .bitrate = 120, .hw_value = 6 },
+	{ .bitrate = 180, .hw_value = 7 },
+	{ .bitrate = 240, .hw_value = 8 },
+	{ .bitrate = 360, .hw_value = 9 },
+	{ .bitrate = 480, .hw_value = 10 },
+	{ .bitrate = 540, .hw_value = 11 },
 };
 
 static struct ieee80211_supported_band zt_band_2ghz = {
@@ -3505,14 +3578,14 @@ static struct ieee80211_channel zt_ch_5ghz[] = {
 };
 
 static struct ieee80211_rate zt_rates_5ghz[] = {
-	{ .bitrate = 60,  .hw_value = 0 },
-	{ .bitrate = 90,  .hw_value = 1 },
-	{ .bitrate = 120, .hw_value = 2 },
-	{ .bitrate = 180, .hw_value = 3 },
-	{ .bitrate = 240, .hw_value = 4 },
-	{ .bitrate = 360, .hw_value = 5 },
-	{ .bitrate = 480, .hw_value = 6 },
-	{ .bitrate = 540, .hw_value = 7 },
+	{ .bitrate = 60,  .hw_value = 4 },
+	{ .bitrate = 90,  .hw_value = 5 },
+	{ .bitrate = 120, .hw_value = 6 },
+	{ .bitrate = 180, .hw_value = 7 },
+	{ .bitrate = 240, .hw_value = 8 },
+	{ .bitrate = 360, .hw_value = 9 },
+	{ .bitrate = 480, .hw_value = 10 },
+	{ .bitrate = 540, .hw_value = 11 },
 };
 
 static struct ieee80211_supported_band zt_band_5ghz = {
@@ -3558,6 +3631,133 @@ static const struct ieee80211_sta_ht_cap zt_ht_cap_5ghz_40 = {
 		.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
 	},
 };
+
+/*
+ * Capabilities as the vendor driver sets them (rwnx_wiphy_init path,
+ * usbwifi_ndis650.sys FUN_14001cfc8 -> FUN_14001cba4 HT / FUN_14001cd20 VHT /
+ * FUN_14001c8dc HE), from its compiled-in rwnx_mod_params (.data 0x1400eb390:
+ * ht/vht/he on, VHT MCS0-9, HE MCS0-11, LDPC, STBC, GF, SGI, SGI80, 20/40, 80,
+ * A-MSDU, SU+MU beamformee) and the 350b:9612 device entry (.data 0x1401023f8:
+ * tx_nss 2, rx_nss 2, both bands).
+ */
+static bool vendor_caps = true;
+module_param(vendor_caps, bool, 0444);
+MODULE_PARM_DESC(vendor_caps, "advertise HT/VHT/HE as the vendor driver does (default 1); 0 = community caps");
+
+#define ZT_TX_NSS 2
+#define ZT_RX_NSS 2
+
+static struct ieee80211_sband_iftype_data zt_iftd[2][2] = {
+	[0] = { { .types_mask = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_P2P_CLIENT) },
+		{ .types_mask = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_P2P_GO) } },
+	[1] = { { .types_mask = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_P2P_CLIENT) },
+		{ .types_mask = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_P2P_GO) } },
+};
+
+/* vendor VHT rx_highest table (.data 0x1400dc5b0): MCS7/8/9 at 20/40/80/160 */
+static const u16 zt_vht_rate[12] = { 65, 78, 78, 135, 162, 180, 292, 351, 390, 585, 702, 780 };
+
+static u16 zt_mcs_map(int mcs, int nss)
+{
+	u16 m = 0;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		m |= (i < nss ? mcs : IEEE80211_VHT_MCS_NOT_SUPPORTED) << (i * 2);
+	return m;
+}
+
+static void zt_set_caps(struct ieee80211_supported_band *sb, int band)
+{
+	struct ieee80211_sta_ht_cap *ht = &sb->ht_cap;
+	struct ieee80211_sta_vht_cap *vht = &sb->vht_cap;
+	const int vmcs = IEEE80211_VHT_MCS_SUPPORT_0_9;	/* min(mcs_map 2, use_2040+1) */
+	int i;
+
+	/* band template (.data 0x1400ee7b0 / 0x1400ee820) */
+	memset(ht, 0, sizeof(*ht));
+	ht->ht_supported = true;
+	ht->ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K;
+	ht->ampdu_density = IEEE80211_HT_MPDU_DENSITY_8;
+	ht->mcs.rx_mask[0] = 0xff;
+	ht->mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+
+	/* FUN_14001cba4 */
+	ht->cap = IEEE80211_HT_CAP_SM_PS |
+		  (1 << IEEE80211_HT_CAP_RX_STBC_SHIFT) |	/* stbc_on */
+		  IEEE80211_HT_CAP_LDPC_CODING |		/* ldpc_on */
+		  IEEE80211_HT_CAP_SUP_WIDTH_20_40 |		/* use_2040 */
+		  IEEE80211_HT_CAP_TX_STBC |			/* tx_nss > 1 */
+		  IEEE80211_HT_CAP_MAX_AMSDU |			/* amsdu_rx_max */
+		  IEEE80211_HT_CAP_SGI_20 | IEEE80211_HT_CAP_SGI_40 |
+		  IEEE80211_HT_CAP_GRN_FLD;			/* gf_rx_on */
+	ht->mcs.rx_mask[4] = 0x01;				/* MCS32 */
+	for (i = 0; i < ZT_RX_NSS; i++)
+		ht->mcs.rx_mask[i] = 0xff;
+	ht->mcs.rx_highest = cpu_to_le16(150 * ZT_RX_NSS);	/* SGI + 40 MHz */
+	/* tx_nss == rx_nss: tx_params left as the template's TX_DEFINED */
+
+	/* FUN_14001cd20, called for both bands */
+	memset(vht, 0, sizeof(*vht));
+	vht->vht_supported = true;
+	vht->cap = IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK |	/* template */
+		   IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991 |
+		   IEEE80211_VHT_CAP_SHORT_GI_80 |		/* sgi80 */
+		   IEEE80211_VHT_CAP_RXSTBC_1 |			/* stbc_on */
+		   IEEE80211_VHT_CAP_RXLDPC |			/* ldpc_on */
+		   IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |	/* bfmee: 0x7000 */
+		   (3 << IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT) |
+		   IEEE80211_VHT_CAP_TXSTBC |			/* tx_nss > 1 */
+		   IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE;	/* murx */
+	vht->vht_mcs.rx_mcs_map = cpu_to_le16(zt_mcs_map(vmcs, ZT_RX_NSS));
+	vht->vht_mcs.tx_mcs_map = cpu_to_le16(zt_mcs_map(vmcs, ZT_TX_NSS));
+	if (band == NL80211_BAND_2GHZ) {
+		/* 2.4 GHz: SGI80 cleared, highest from the 40 MHz column */
+		vht->cap &= ~IEEE80211_VHT_CAP_SHORT_GI_80;
+		vht->vht_mcs.rx_highest = cpu_to_le16(zt_vht_rate[3 + vmcs] * ZT_RX_NSS);
+		vht->vht_mcs.tx_highest = cpu_to_le16(zt_vht_rate[3 + vmcs] * ZT_TX_NSS);
+	} else {
+		vht->vht_mcs.rx_highest = cpu_to_le16(zt_vht_rate[6 + vmcs] * ZT_RX_NSS);
+		vht->vht_mcs.tx_highest = cpu_to_le16(zt_vht_rate[6 + vmcs] * ZT_TX_NSS);
+	}
+
+	/* FUN_14001c8dc: raw element bytes ORed onto a zero template */
+	for (i = 0; i < 2; i++) {
+		struct ieee80211_sta_he_cap *he = &zt_iftd[band][i].he_cap;
+		u8 *mac = he->he_cap_elem.mac_cap_info, *phy = he->he_cap_elem.phy_cap_info;
+
+		memset(he, 0, sizeof(*he));
+		he->has_he = true;
+		mac[2] |= 0x02;			/* ALL_ACK */
+		phy[0] |= 0x02;			/* use_2040: 40 MHz in 2.4 GHz */
+		phy[1] |= 0x20;			/* ldpc_on */
+		phy[1] |= 0xc0;
+		phy[2] |= 0x27;			/* 0x23, tx_nss > 1: 0x27 */
+		phy[3] |= 0x24;			/* tx_nss > 1 */
+		phy[2] |= 0x08;			/* stbc_on */
+		phy[3] |= 0x40;
+		phy[4] |= 0x0d;			/* bfmee */
+		phy[5] |= 0xc0;
+		phy[6] |= 0x6f;
+		phy[7] |= 0x04;
+		phy[8] |= 0x82;
+		phy[9] |= 0x30;
+		he->he_mcs_nss_supp.rx_mcs_80 =
+			cpu_to_le16(zt_mcs_map(IEEE80211_HE_MCS_SUPPORT_0_11, ZT_RX_NSS));
+		he->he_mcs_nss_supp.tx_mcs_80 =
+			cpu_to_le16(zt_mcs_map(IEEE80211_HE_MCS_SUPPORT_0_11, ZT_TX_NSS));
+		he->he_mcs_nss_supp.rx_mcs_160 = cpu_to_le16(0xffff);
+		he->he_mcs_nss_supp.tx_mcs_160 = cpu_to_le16(0xffff);
+		he->he_mcs_nss_supp.rx_mcs_80p80 = cpu_to_le16(0xffff);
+		he->he_mcs_nss_supp.tx_mcs_80p80 = cpu_to_le16(0xffff);
+		if (band == NL80211_BAND_5GHZ) {
+			phy[8] &= ~0x02;
+			phy[0] &= ~0x02;
+			phy[0] |= 0x04;		/* use_2040 || use_80 */
+		}
+	}
+	_ieee80211_set_sband_iftype_data(sb, zt_iftd[band], 2);
+}
 
 static struct zt_dev *zt_from_hw(struct ieee80211_hw *hw)
 {
@@ -3652,16 +3852,33 @@ static void zt_mac_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vi
 }
 
 /* 切换信道：厂商格式的 12 字节参数（5 GHz 时首字段为 1）。 */
-static int zt_set_channel(struct zt_dev *z, u16 freq)
+/*
+ * MM_SET_CHANNEL_REQ from a chandef, as the vendor ztop path builds it
+ * (usbwifi_ndis650.sys FUN_140004ba8): { u8 band; u8 type (bw2chnl);
+ * u16 prim20; u16 center1; u16 center2; u16 flags (NO_IR 1, RADAR 4);
+ * s8 tx_power (max_power, <=127); u8 phy_idx }.
+ */
+static int zt_set_chandef(struct zt_dev *z, const struct cfg80211_chan_def *cd)
 {
-	u8 chan[12];
+	static const u8 bw2chnl[] = {
+		[NL80211_CHAN_WIDTH_20_NOHT] = 0, [NL80211_CHAN_WIDTH_20] = 0,
+		[NL80211_CHAN_WIDTH_40] = 1, [NL80211_CHAN_WIDTH_80] = 2,
+		[NL80211_CHAN_WIDTH_80P80] = 4, [NL80211_CHAN_WIDTH_160] = 3,
+	};
+	struct ieee80211_channel *c = cd->chan;
+	u8 b[12];
 
-	memset(chan, 0, sizeof(chan));
-	put_unaligned_le16(freq > 2500 ? 1 : 0, chan + 0);
-	put_unaligned_le16(freq, chan + 2);
-	put_unaligned_le16(freq, chan + 4);
-	put_unaligned_le16(0x14, chan + 10);
-	return zt_cmd_fifo(z, 0x0010, chan, sizeof(chan), 0x0011, 1000);
+	memset(b, 0, sizeof(b));
+	b[0] = c->band;
+	b[1] = cd->width < ARRAY_SIZE(bw2chnl) ? bw2chnl[cd->width] : 0;
+	put_unaligned_le16(c->center_freq, b + 2);
+	put_unaligned_le16(cd->center_freq1, b + 4);
+	put_unaligned_le16(cd->center_freq2, b + 6);
+	put_unaligned_le16(((c->flags & IEEE80211_CHAN_NO_IR) ? 1 : 0) |
+			   ((c->flags & IEEE80211_CHAN_RADAR) ? 4 : 0), b + 8);
+	b[10] = min(c->max_power, 127);
+	b[11] = 0;
+	return zt_cmd_fifo(z, 0x0010, b, sizeof(b), 0x0011, 1000);
 }
 
 /*
@@ -3949,10 +4166,12 @@ static int zt_mac_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	 * 关联/数据路径（mac80211 通过 config 切信道）必须在这里补上。 */
 	if (tx_prep && zt_scan_setup(z))
 		dev_warn(&z->intf->dev, "config: 前置序列失败\n");
-	if (zt_set_channel(z, freq))
+	/* vendor FUN_140001c20 -> FUN_140006510 -> (ztop) FUN_14001fa30: chandef */
+	if (zt_set_chandef(z, &hw->conf.chandef))
 		dev_warn(&z->intf->dev, "config: 切到 %u MHz 无 CFM\n", freq);
 	else
-		dev_info(&z->intf->dev, "config: 信道 -> %u MHz\n", freq);
+		dev_info(&z->intf->dev, "config: 信道 -> %u MHz w%d c1 %u\n", freq,
+			 hw->conf.chandef.width, hw->conf.chandef.center_freq1);
 	mutex_unlock(&z->lock);
 idle:
 	/* rwnx_ops_config (Windows FUN_140001c20): IEEE80211_CONF_CHANGE_IDLE ->
@@ -4348,7 +4567,18 @@ static void zt_mac_register(struct zt_dev *z)
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MONITOR);
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &zt_band_2ghz;
 	hw->wiphy->bands[NL80211_BAND_5GHZ] = &zt_band_5ghz;
-	if (ht_cap_enable) {
+	if (vendor_caps) {
+		/* vendor FUN_140003f60 hw flags that do not change the TX skb shape;
+		 * TX_AMSDU / TX_FRAG_LIST come with the TX path (2048 B linear buffer) */
+		ieee80211_hw_set(hw, SPECTRUM_MGMT);
+		ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+		ieee80211_hw_set(hw, SUPPORTS_HT_CCK_RATES);
+		ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
+		zt_set_caps(&zt_band_2ghz, NL80211_BAND_2GHZ);
+		zt_set_caps(&zt_band_5ghz, NL80211_BAND_5GHZ);
+		dev_info(&z->intf->dev, "vendor caps: HT40 SGI LDPC STBC GF, VHT80 MCS0-9, HE MCS0-11, %ux%u\n",
+			 ZT_TX_NSS, ZT_RX_NSS);
+	} else if (ht_cap_enable) {
 		if (ht_width40) {
 			zt_band_5ghz.ht_cap = zt_ht_cap_5ghz_40;
 			dev_info(&z->intf->dev,
