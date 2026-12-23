@@ -1,23 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# ZT9612U (ZTOP / ACEV100) USB Wi-Fi 驱动安装脚本
-#
-# 当前驱动能力（务必先读）：
-#   已实现并实机验证：固件装载（M1）、IPC 初始化 + /dev/zt9612 通道（M2）、
-#   mac80211 接口（M3.1）、双频扫描（M3.2/M3.5）、关联（M3.3）、数据面（M3.4）、
-#   WPA2-PSK 加密（CCMP 由 mac80211 软件加解密）
-#   ⇒ 装完手动加载后可以得到一个 managed 模式的无线接口（名字按 MAC 生成，
-#     形如 wlx + 12 位十六进制），能扫描、关联、DHCP、ping 外网。
-#   实测吞吐（**端到端**，对端 TCP sink 接收侧逐字节核对）：5 GHz 上传 12.7–14.9 Mbit/s、
-#   下载 18.5–20.4 Mbit/s；2.4 GHz 上传 6.5–7.5 Mbit/s；UDP 容量上限 15.0 Mbit/s。
-#   同空口下载更快 ⇒ **约 15 Mbit/s 是固件 TX 侧上限，不是链路容量**；厂商**经出口核对**的
-#   空口实测是 13.37–18.21 Mbit/s ⇒ 属同一量级。流传的"厂商 95.3 Mbit/s（差 26 倍）"
-#   是**近端 TCP sink 口径、不可比**，该说法已退役。固件站点会话与 A-MPDU 聚合都已实现
-#   并能长跑（TCP 下 10,930 次零断言），但**都不提升吞吐**（`ampdu_en` 默认关）；
-#   主机侧七个提速杠杆已逐一实测证否，速率由固件内部 ARRM 决定。
-#   注意：`iw link` 报的 1.0 Mbit/s **不是**真实发射速率，见 TROUBLESHOOTING.md。
-#   本脚本只负责把模块正确编译、签名、安装，并把已知风险（见 TROUBLESHOOTING.md）挡住。
+# ZT9612U (ZTOP / ACEV100) USB Wi-Fi driver installer: builds, signs (Secure
+# Boot), installs and loads the module once. Features and known issues: see
+# README.md and TROUBLESHOOTING.md. The firmware comes from the adapter's own
+# disc (scripts/setup-mode-switch.sh, scripts/install-firmware.sh).
 #
 # 用法:
 #   sudo ./install-driver.sh                # 默认：编译 + 安装，保留 blacklist（不自动加载）

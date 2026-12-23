@@ -9,6 +9,20 @@
 
 > 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
 
+### Fork: AP / monitor / vendor message layer, then cleanup (English)
+
+- Vendor control layer, TX descriptor and TX engine, A-MPDU / BA, firmware
+  beacons, ACK reports (0x0211), TX rate (0x0601), connection loss (0x0201),
+  channel survey (0x020c), hardware CCMP / CCMP-256, HE BSS colour; AP and
+  monitor modes. Firmware installed from the adapter's own disc
+  (`scripts/zt9612-fwcutter.py`).
+- Cleanup: the community-template path and the experiment parameters are
+  gone (the tested values are built in); four parameters remain
+  (`fw_bcn`, `ack_rep`, `survey`, `hw_gcmp`). `/dev/zt9612` and the
+  debugfs files that write to the firmware are only built with
+  `make DEBUG=1`. `driver/zt9612_fw.c` removed. Comments, log messages and
+  the documentation are in English; routine messages are `dev_dbg`.
+
 ## [Unreleased] r62（2026-10-08）：卸载路径的**工作项重排窗口**（已修，补丁待实机回归）
 
 - **第三轮静态审查换到并发/生命周期**。先记账（都是干净的）：两个 URB 完成回调**不取 mutex**

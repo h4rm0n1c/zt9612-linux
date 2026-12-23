@@ -19,7 +19,7 @@
 已知不覆盖：注释与字符串混排的极端写法、`#if 0` 里的代码块。宁可少报，不要误报。
 
 用法：
-    python ci/check_comments.py                # 默认检查 driver/zt9612.c、driver/zt9612_fw.c
+    python ci/check_comments.py                # 默认检查 driver/zt9612.c
     python ci/check_comments.py FILE...        # 指定文件
 
 只读脚本。退出码：0 = 结构正常；1 = 发现问题。
@@ -29,7 +29,7 @@ from __future__ import annotations
 import re
 import sys
 
-DEFAULT = ["driver/zt9612.c", "driver/zt9612_fw.c"]
+DEFAULT = ["driver/zt9612.c"]
 # 一眼就是代码的行（出现在块注释里就可疑）
 CODE_HINT = re.compile(
     r"^\s*(#\s*\w|static\b|struct\b|union\b|enum\b|typedef\b|"
