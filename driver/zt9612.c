@@ -6024,6 +6024,9 @@ static int zt_v_bss_color(struct zt_dev *z, u8 vif, u8 color, bool enabled, bool
 {
 	u8 b[5] = { vif, color & 0x3f, (enabled ? 1 : 0) | (partial ? 2 : 0) };
 
+	dev_info(&z->intf->dev, "bss_color: vif %u color %u en %d partial %d\n",
+		 vif, color & 0x3f, enabled, partial);
+
 	return zt_v_msg(z, 0x005a, b, 5, true, NULL, 0, NULL);
 }
 
@@ -6587,7 +6590,12 @@ static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif 
 	if ((changed & BSS_CHANGED_CQM) && vif->type == NL80211_IFTYPE_STATION)
 		if (zt_v_cfg_rssi(z, v, info->cqm_rssi_thold, info->cqm_rssi_hyst))
 			goto out;
-	if (changed & BSS_CHANGED_HE_BSS_COLOR)
+	/* mac80211 fills he_bss_color at assoc / AP start without raising
+	 * BSS_CHANGED_HE_BSS_COLOR (measured: never seen), so apply it there too;
+	 * otherwise MAC reg 0x26b00034 stays 0 (colour unset) */
+	if ((changed & BSS_CHANGED_HE_BSS_COLOR) ||
+	    (info->he_support && (((changed & BSS_CHANGED_ASSOC) && vif->cfg.assoc) ||
+				  ((changed & BSS_CHANGED_BEACON_ENABLED) && info->enable_beacon))))
 		zt_v_bss_color(z, v, info->he_bss_color.color, info->he_bss_color.enabled,
 			       info->he_bss_color.partial);
 out:
