@@ -4,9 +4,10 @@
 **公开副本**：本文件位于 `ci/`，不在 .gitignore 的排除范围内，会随公开仓库发布，
 公开 CI 上一定跑得到它（见 `.github/workflows/docs.yml`）。
 
-理由（仓库约定，见本地 `docs/14-GitHub仓库规范.md` §2.4）：
-文档与代码注释一律用中文，告警用 GitHub alert 语法（`> [!WARNING]`）或文字（「注意」）
-表达；emoji 在终端、diff、邮件与补丁里表现不一致，会污染 `grep` 结果，也让文档显得不严肃。
+Why (repository convention, see AGENTS.md): docs and code comments are in
+English; warnings use GitHub alert syntax (`> [!WARNING]`) or plain words.
+Emoji render inconsistently in terminals, diffs, mail and patches, and they
+pollute `grep` results.
 
 检查范围：默认扫描仓库根下的文本文件，跳过二进制、版本控制目录与本地保留的大体量数据
 （`re/`、`firmware_from_cd/`、`.workbuddy/`）。公开 CI 树上没有这些目录，判断逻辑不变。
