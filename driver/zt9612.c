@@ -73,30 +73,8 @@
  * `tx_agg_max_len`（也是固件侧的安全上限，见文件头注释）。
  */
 #define ZT_TXRAW_MAX	8192
-/*
- * 聚合实验（ampdu_en）用的更大缓冲：**A-MPDU 由本驱动自己组帧** —— mac80211 一次
- * `ieee80211_tx_dequeue()` 只给一个 MPDU，把多个 MPDU 拼进**同一次** bulk 传输是驱动的事
- * （2026-09-30 从厂商上传抓包定案：EP5 的传输长度是 1608 / 3200 / 4808，
- *  即 1/2/3 个 `WLAN`+描述符+MPDU 单元首尾相接，每个单元 8 字节对齐）。
- */
-#define ZT_AGG_BUF_SIZE		16384
-#define ZT_AGG_SUBFRAMES	8
-/* 一个 txq 每次唤醒最多做几轮"攒批 + 发送"（防止在 work 里长时间独占） */
-#define ZT_AGG_MAX_BLOCKS	16
-/*
- * 聚合时**非末尾单元**的固定槽位（厂商实测：下一个 `WLAN` 恒在 +1608）。
- * 1608 = 8(WLAN 头) + 28(描述符) + 1572(MPDU 上限) 且是 8 的倍数。
- * 末尾单元只补到 8 字节对齐 ⇒ 传输长度 = (n-1)×1608 + align8(8+hlen_last)。
- */
-#define ZT_AGG_STRIDE		1608
-/*
- * 单次聚合传输的总长上限（2026-10-01 逆向定案）：厂商 hif.c 的 host TX soft agg
- * 把它硬编码为 `tx_agg_max_len = 0x2000 = 8192`（`tx_agg_int` @ 0x1400314cc：
- * tx_buf_size 超过它直接软断言 hif.c:0x343）。我们 8 单元 × 1608 = 12864 字节
- * 是厂商机制下**不可能产生**的传输尺寸；对齐这个上限，把"尺寸维度"从死亡
- * 排除矩阵里消掉（re/AMPDU_PUSH_STATUS.md 第 14 轮）。
- */
-#define ZT_AGG_XFER_CAP		8192
+/* tx_work: next_txq() rounds per access category and pass */
+#define ZT_TXQ_MAX_ROUNDS	128
 /*
  * RX 缓冲必须容得下一个满尺寸的 802.11 数据帧，不能按"扫描帧都不大"来定。
  * 实测（2026-09-26）：MAX_FRAME=1024 时，ping payload ≥ 900 字节（MPDU≈968）
@@ -154,460 +132,6 @@
 #define SUB_RUN		0x05
 
 #define ZT_MAGIC	0x545A		/* "ZT" */
-
-static int do_init = 1;
-module_param(do_init, int, 0644);
-MODULE_PARM_DESC(do_init, "run the synchronous IPC init sequence after boot (default 1)");
-
-static int do_boot = 1;
-module_param(do_boot, int, 0644);
-MODULE_PARM_DESC(do_boot, "download firmware (default 1); set 0 to reuse an already running firmware");
-
-/*
- * M3.4 实验开关：扫描时是否主动发 probe request（TX 数据路径，EP5-OUT）。
- *   0 = 被动扫描（默认，已验证：只听 beacon）
- *   1 = 发送本驱动自建的广播 probe request
- *   2 = 逐字节重放抓包里厂商的 probe request（用于区分"帧内容问题"与"描述符/状态问题"）
- * 已知：修好 MAC/MM_ADD_IF（第 10 轮）之后，**模式 2 实测能收到 probe response**
- * （probe=13 / probe-resp=22）；模式 1 自那以后没有单独复验过，不要当成已验证。
- * 主动发送曾长期收不到响应，原因不在帧里而在 vif 地址（见 re/DRIVER_PROGRESS.md 第 10 轮）。
- */
-static int scan_probe;
-module_param(scan_probe, int, 0644);
-MODULE_PARM_DESC(scan_probe, "0=passive scan (default), 1=send own probe request, 2=replay vendor probe");
-
-/* M3.4 实验：TX 变体（用于定位"帧被接受但没发出去"的原因） */
-static int tx_ep = EP_TX_NUM;		/* 发送端点号（5/6/7 试验） */
-module_param(tx_ep, int, 0644);
-MODULE_PARM_DESC(tx_ep, "TX bulk OUT endpoint number (default 5)");
-
-static int init_vif = 1;
-module_param(init_vif, int, 0444);
-MODULE_PARM_DESC(init_vif, "create the community init-time STA VIF (vendor: 0)");
-static int tx_prep = 1;			/* 切信道前是否重放厂商的使能序列 */
-module_param(tx_prep, int, 0644);
-MODULE_PARM_DESC(tx_prep, "replay the vendor TX-enable sequence before SET_CHANNEL (default 1)");
-
-static int tx_variant;			/* 0=正常 1=描述符+0x00 置 0 2=不带描述符 3=补齐到 512 */
-module_param(tx_variant, int, 0644);
-MODULE_PARM_DESC(tx_variant, "TX frame variant for experiments (default 0)");
-
-/*
- * v0.3 阶段 B：TX status 上报（默认关闭，用实验开关控制）。
- *
- * 背景：驱动发完帧直接释放 skb，mac80211 的速率控制（minstrel_ht）收不到任何反馈，
- * 于是 `iw link` 恒报 1.0 Mbit/s。这个开关用来回答一个关键问题：
- * **速率控制拿到反馈后，速率与实测吞吐会不会动？**
- *
- *   0 = 不上报（默认，与 v0.2.0 行为一致）
- *   N = 上报；每 `tx_status_probe` 帧里把 1 帧标成"已被 ACK"，其余标成失败
- *       （N 的数值本身不参与判断，只看是否为 0）
- *
- * 为什么默认不上报、且要留"乐观探测"：**我们并不知道帧是否真的被 ACK** ——
- * USB 写入成功不等于空口成功，固件也没给我们确认通道。如果无条件上报
- * "已 ACK"，就是在骗速率控制（会让它以为高数据率可用）。
- * 因此：
- *   * `ack` 只在每 `tx_status_probe` 帧里"乐观探测"一次（默认 100，
- *     minstrel 的 ewma 约 100 帧半衰期，所以这个比例足以让它周期性往上试），
- *   * 其余帧一律如实报 false —— 宁可在这一轮显得慢，也不给速率控制灌假数据。
- *
- * 判据（见 docs/09-v0.3-吞吐开发计划.md 阶段 B）：
- *   * `iw link` 的 tx bitrate 开始变化 + 吞吐同步上升 ⇒ 主机速率进得去，走阶段 C；
- *   * `iw link` 变了但吞吐不动 ⇒ 固件自己选速，转逆向（docs/09 §4）；
- *   * 吞吐下降或出现重传/失败激增 ⇒ 立刻把开关调回 0。
- */
-static int tx_status_on;		/* 0 = 关闭；非 0 = 开启上报 */
-module_param_named(tx_status, tx_status_on, int, 0644);
-MODULE_PARM_DESC(tx_status, "report TX status to mac80211: 0=off (default), non-zero=on");
-
-static int tx_status_probe = 100;
-module_param(tx_status_probe, int, 0644);
-MODULE_PARM_DESC(tx_status_probe, "when reporting, mark 1 frame in N as acknowledged (default 100)");
-
-/*
- * 调查用开关：把接下来 N 个收到的 USB 传输的长度打出来。
- *
- * 用法（可随时重置，不必重载模块）：
- *   sudo sh -c 'echo 40 > /sys/module/zt9612/parameters/rx_debug'
- *   ... 触发要观察的流量（例如 ping -s 1400 -M do <gw>）...
- *   sudo journalctl -k --since '-1 min' | grep rxdbg
- *
- * 两个坑（都踩过）：
- *   1) 别用 `echo N | sudo tee <file>` 写这个参数 —— tee 会把 stdin 吃光，
- *      N 根本进不去（用 `sudo sh -c 'echo N > ...'`）；
- *   2) 读日志用 journalctl -k：本机 `kernel.dmesg_restrict=1` 且 printk 级别低，
- *      `dmesg` 直接读是空的。
- *
- * 2026-09-26 用它得到的**现象**：ping payload 900 时能看到 usb_len=1038 的回复帧，
- * 而 payload 1400（100% 丢包）时整段窗口里 usb_len 最大只有 570（全是背景流量）。
- * 当时据此解读为"设备对超过约 1030 字节的帧直接丢弃" —— **该解读已于 2026-09-27 证伪**
- * （见文件头 ZT_TX_BUF_SIZE 注释）：payload 1400 的**请求帧本身**就被驱动 TX 侧 988 字节
- * 上限丢掉了，自然没有回复帧可看；设备接收侧完全正常（采样 14095 帧，98.9% >1030 字节）。
- *
- * 默认 0（关闭）。
- */
-static int rx_debug_left;		/* >0 时继续打印，每条递减 */
-module_param_named(rx_debug, rx_debug_left, int, 0644);
-MODULE_PARM_DESC(rx_debug, "log the length of the next N received USB transfers (write N to start)");
-
-/*
- * 实验开关（默认关闭）：给 5GHz band 声明 HT 能力。
- *
- * 背景：v0.3.1 修好 5GHz 之后，同一张卡实测 9~12 Mbit/s，而厂商 Windows 驱动
- * 在 5GHz 上是 13.4~18.2 Mbit/s，且厂商驱动跑的是 802.11ax / 573~1201 Mbps PHY。
- * 本驱动此前不声明 band->ht_cap，mac80211 只能跑 legacy OFDM（6~54 Mbps）。
- *
- * 实测结论（2026-09-27，同一张卡 + 同一个 5GHz BSS + 同一 URL，10s x 3 中位数，
- * A/B/A 共 5 臂 —— 详见 re/EXPERIMENT_HT_VHT.md）：
- *   - 声明 HT：15.71 / 14.28 Mbit/s；不声明：12.91 / 14.29 / 12.27 Mbit/s
- *     ⇒ 约 1.14x，**与同臂内的漂移（~15%）同量级，收益不成立**；
- *   - 机制：即使协商上 HT，`station dump` 的速率也停在 **MCS 0**（6.5 MBit/s）——
- *     驱动不上报 TX status（tx_status 默认关），mac80211 的速率控制拿不到反馈、爬不上去；
- *   - **副作用**：声明后 mac80211 会尝试发起 TX Block-Ack 会话。当时本驱动没有
- *     `ampdu_action`，于是触发 `WARNING: net/mac80211/agg-tx.c:623`（docs/09 阶段 D 预警过）。
- *     **已于 v0.4 处理**：实现了 `.ampdu_action`（见 ampdu_en），`ampdu_en=0` 时不声明
- *     `AMPDU_AGGREGATION`、mac80211 不会发起会话 ⇒ 本 WARNING 不再出现；
- *     `ampdu_en=1` 时会话能建立，但**压流量会掉线**，因此两个开关默认都关。
- *
- * ⇒ 默认保持关闭。**HT 的真正意义是"A-MPDU 聚合的前置条件"**（mac80211 的
- *   `ieee80211_aggr_check()` 在未声明 HT 时直接返回，实测见 docs/04 D16），
- *   而不是它自己能提速；要继续走聚合这条路，剩下的是**固件对 A-MPDU 的推送/封装语义**
- *   （驱动现在仍是一帧一次 bulk + 28 字节描述符，吃不下 mac80211 交下来的聚合 skb）。
- *   声明范围刻意保守：只 5GHz、只 HT20（不含 40MHz）、不声明聚合相关 hw 标志。
- */
-static int ht_cap_enable;
-module_param(ht_cap_enable, int, 0644);
-MODULE_PARM_DESC(ht_cap_enable, "experimental: advertise HT on the 5GHz band (default 0; measured no throughput gain, but it is the prerequisite for A-MPDU aggregation - see docs/04 D16 and re/EXPERIMENT_HT_VHT.md)");
-
-/*
- * r43 实验开关（默认关闭）：把 5GHz 的 HT 能力从 HT20 放宽到 HT40
- * （SUP_WIDTH_20_40 + SGI_40，rx_highest 144 -> 300）。
- *
- * 动机：r43 换 AP 对照已证明约 15 Mbit/s 是设备侧上限、与 AP 无关
- * （mesh AP 12.7-14.2，手机热点 13.9-15.5，两者同档），而两个 AP
- * 都提供 HT40。驱动此前只声明 HT20 ⇒ 40 MHz 从未进入协商 ⇒ 这是
- * 主机侧唯一还没试过、且可能影响固件速率表的入口（描述符速率字 /
- * 速率消息 / RC 块三条已在 r42 全部证否）。只改 HT 带宽，不声明 VHT/HE。
- */
-static int ht_width40;
-module_param(ht_width40, int, 0644);
-MODULE_PARM_DESC(ht_width40, "experimental: advertise HT40 (SUP_WIDTH_20_40 + SGI_40) instead of HT20 on the 5GHz band; requires ht_cap_enable=1; 0=off (default, HT20)");
-
-/*
- * 实验开关（默认关闭）：打印接下来 N 条 EP2-IN 通知的内容。
- *
- * 背景：厂商 Windows 驱动在**每一次** EP5-OUT 前后都在读 EP2-IN 上的 6 字节通知
- * （抓包：`ep=0x82 dlen=6`，内容如 `00fbffffff00` / `00fcff000000`，随 TX 推进变化，
- * 像"已完成 TX 序号 / 队列水位"），而本驱动此前**完全没有接管这条通道**
- * （见 re/REPORT_TX_RE.md 的 C1）。同一台机器实测：厂商驱动上传 95.3 Mbit/s、
- * 本驱动 3.65 Mbit/s —— 差 26 倍。待验证的假设是"固件要等主机把通知取走才放行下一帧"。
- *
- * 无论本开关是否为 0，这条通道都会被**持续读取**（计数见 debugfs `zt9612/ntf_count`）；
- * 本开关只决定是否把内容打进 dmesg。
- *
- * **实测结论（2026-09-27）：假设已被证伪** —— 本设备 interface 0 **只有 5 个端点**
- * （EP4-IN + EP5/6/7/8-OUT），**根本没有 EP2-IN**，所以那条 6 字节通知不属于本设备
- * （或不在本接口）。代码保留接管逻辑，v0.4 起找不到端点就自动跳过。
- */
-static int ntf_log;
-module_param(ntf_log, int, 0644);
-MODULE_PARM_DESC(ntf_log, "experimental: log the next N EP2-IN TX notifications (0 = off; the channel is always read)");
-
-/*
- * 实验开关（默认 0 = 与 0.3.x 行为完全一致）：数据帧描述符的**字段级**模板。
- *
- * 背景（re/EXPERIMENT_TX_RATE.md §5~6）：厂商上传时的 USB 抓包显示，厂商对**数据帧**用的
- * 描述符常量与我们不同 —— 我们的值全部抄自**管理帧**（扫描 probe request）。
- * 逐字段二分（裸 TX 微基准，同一链路、1436 字节传输）：
- *
- *   mask=0x00（全管理，基线） 6.67 Mbit/s
- *   mask=0x02 仅 +0x08=0x0000   → 178.88 Mbit/s   ← 关键字段（我们发 0xff00）
- *   其余单字段（0x01/0x04/0x08/0x10/0x20）→ 5.0~6.5 Mbit/s，**无效果**
- *   mask=0x3F（全部）           → 195~243 Mbit/s
- *
- * 位定义（仅作用于**加密单播数据帧**）：
- *   bit0 +0x06=0x0000   bit1 +0x08=0x0000   bit2 +0x0a=0x1312
- *   bit3 +0x0c=0x0040   bit4 +0x14=0x0200   bit5 +0x1a=0x7540
- *
- * 之所以做成位掩码而不是直接改常量：把全部字段都换成数据模板时 **DHCP 拿不到地址**
- * （关联与四次握手正常）。需要逐字段找出"提速必需"与"断网元凶"分别是哪个。
- */
-static int tx_desc_mask;
-module_param(tx_desc_mask, int, 0644);
-MODULE_PARM_DESC(tx_desc_mask, "experimental: bitmask of vendor DATA-frame descriptor fields to apply to protected unicast data frames (0 = off; bit1 = +0x08, the one that matters)");
-
-/*
- * 实验开关（默认 0 = 与 0.3.x 行为完全一致）：**固件站点会话**。
- *
- * 背景（re/REPORT_TX_SESSION.md）：厂商 Windows 驱动在关联完成后发
- * MM_STA_ADD_REQ(0x0A, 48 字节) 让固件分配 sta_idx，之后数据帧描述符 +0x09 带上它，
- * 同一链路上传 95.3 Mbit/s；本驱动从不发这条消息（所有帧 staid=0xff）⇒ 上传 3.7 Mbit/s。
- *
- * 现状（2026-09-27 实测，第 4~5 轮）：**已打通**。48 字节模板取自
- * `re/REPORT_STA_ADD_STRUCT.md`（头部 +0x00~+0x13 是速率配置、尾部 +0x14~+0x2F 是
- * A-MPDU 上限/flags/站点键），实机 CFM 返回 `status=0`、`sta_idx=0/1/2`，
- * 链路/DHCP/上网不受影响、0 条 WARNING。
- *
- * 但**吞吐没变**：A/B（同一 AP）上传 0.38 vs 0.33 Mbit/s、下载 3.99 vs 3.71，都在噪声内
- * ⇒ 只让描述符带上 `sta_idx` **不足以**打开厂商的 95 Mbit/s 快路径（见 CHANGELOG [Unreleased]）。
- * 因此默认仍为 0；聚合已经实装（`ampdu_en`，见下面的注释与 CHANGELOG `[Unreleased]`），
- * 剩下的卡点是 **A-MPDU 的推送/封装语义**。不要再在这里盲试载荷常量：
- * 改 `+0x00 format` 之类会直接被固件在 `rc.c:676` 断言（实测），BA/STA 的新消息一律
- * "先打日志、再发一条、一次一个变量"。
- */
-static int sta_add_en;
-module_param(sta_add_en, int, 0644);
-MODULE_PARM_DESC(sta_add_en, "experimental: send MM_STA_ADD_REQ after association and put the sta_idx into data descriptors (0=off; firmware accepts the payload but throughput is unchanged - see re/REPORT_STA_ADD_STRUCT.md and CHANGELOG [Unreleased])");
-
-/*
- * r20 重连聋隔离臂（_r20_slotverify/_r20_stafix）：
- * 固件断开后会话回收失效（或 STA_DEL 无效），重连分配新 sta_idx 后加密
- * 单播 TX 全丢；首连（slot 0）与明文帧（staid=0xff）均正常。
- *   tx_staidx=0：加密单播数据帧也走"无站点"描述符（0xff00），
- *               验证 staid 路由是否为丢帧开关（SW 加密固件不需要 staid）。
- */
-static int tx_staidx = 1;
-module_param(tx_staidx, int, 0644);
-MODULE_PARM_DESC(tx_staidx, "1=write sta_idx into TX descriptor staid byte for protected unicast data (default); 0=always no-station 0xff path (r20 reconnect-deafness isolation arm)");
-
-/*
- * r22 实验臂（默认 0）：把加密单播数据帧描述符的前 4 字节从厂商稳态形态
- * 0xffffffff 换成关联期 46B 形态的头部 `00 staid 05 00`。
- *
- * 证据（2026-10-02，re/_r21_decode.txt L6/L1008/L1040/L1064）：厂商 EP5 上行
- * 描述符 +0x01 = sta_idx（02→03 随 STA_ADD_CFM 同步演化，铁证）、+0x02 = 0x05
- * 恒定（与 STA_ADD format=5 呼应）、+0x00/+0x03 = 0。我们的稳态模板这里恒
- * 0xffffffff —— 两套形态唯一可低成本缝合的硬差异。
- * 若启用后固件 TX 死锁消失（ping 持续通）⇒ 死锁根因 = 描述符头形态不符。
- */
-static int tx_staid4b;
-module_param(tx_staid4b, int, 0644);
-MODULE_PARM_DESC(tx_staid4b, "1=TX desc bytes[0..3] = 00 staid 05 00 (vendor assoc-phase header, r22); 0=vendor steady-state 0xffffffff (default)");
-
-/*
- * 重连聋修复（_r20_twoarms 臂 B，r20 默认启用）：
- * 固件对断开后的会话清理不可逆——重连后无论新槽位（sta_idx>=1）还是
- * 无站点描述符，加密单播 TX 一律被丢（首连 slot 0 与明文帧正常）。
- * 唯一实测可用的重连路径 = 保留固件会话：
- *   sta_del_en=0：断开不下发 MM_STA_DEL（0x0C），固件会话保持；
- *   sta_reuse=1 ：同 BSSID 再关联时跳过 STA_ADD，沿用旧 sta_idx。
- * 已知代价：BSSID 变化（漫游）时 sta_reuse 不命中 => 新槽位，旧槽位泄漏
- * （固件 ~250 槽，耗尽后 STA_ADD_CFM status=1，需重载模块恢复）。
- * 注意：ampdu_en=1 与会话复用重连的组合未验证（BA 状态跨断开残留）。
- */
-static int sta_del_en;
-module_param(sta_del_en, int, 0644);
-MODULE_PARM_DESC(sta_del_en, "1=send MM_STA_DEL on disconnect; 0=keep firmware session across reconnects (DEFAULT, r20: firmware drops encrypted TX after disconnect cleanup - session reuse is the only working reconnect path)");
-
-static int sta_reuse = 1;
-module_param(sta_reuse, int, 0644);
-MODULE_PARM_DESC(sta_reuse, "1=skip MM_STA_ADD when a session for the same BSSID exists (DEFAULT, r20: validated 2x reconnect 0% loss, see re/_r20_twoarms)");
-
-/*
- * #MCS-RX-DEAF 实验开关（2026-10-01，第 17 轮）。
- *
- * 现象：HT 关联（ht_cap_enable=1）下，AP 发的 MCS **单播**一个都到不了 USB
- * （EAPOL/广播/管理帧正常，ping 100% loss）；ht_cap_enable=0 反而全通。
- *
- * H1'（根因假设，证据链闭合于 re/REPORT_STA_ADD_STRUCT.md §3.2/§6.2）：
- * 我们的 STA_ADD 48B 载荷头部是**速率控制块**，模板 `zt_sta_add_tmpl` 的
- * +0x00 format=0 ⇒ 固件把对端登记为 legacy-only 站点 ⇒ AP 的 MCS 单播在
- * 固件 RX 策略层被丢弃（到不了主机）。厂商驱动的 format 由对端能力分支
- * （{0=legacy, 2=HT, 4=VHT, 5=HE}），我们恒发 0。
- *
- * 取值：
- *   0 = 现行 legacy 模板（基线，行为与 0.4 之前一致）
- *   2 = HT 登记：format=2 + 速率集改为 5G OFDM 位（rate_map/rate_map_l=0x0ff0，
- *       r_idx=4/4=位图最低置位位）。**注意是 5G 专用**：band==1 时厂商驱动把
- *       位图 <<4（CCK 位 0..3 在 5G 不存在）；2.4G 上要用未移位的位图，另行加值。
- *
- * 第 17 轮实测（两臂，均使固件当场挂：-71 boot failed、USB 重枚举、STA_ADD
- * no CFM）：① flags=0；② flags=0x04（§2.3 证据级公式，HT 站点必带 bit2）。
-   band 一致性与 flags 两个候选修正都无效 ⇒ format=2 的载荷还有别的不自洽
- * （K1：固件拿 beacon 缓存的 AP HT 能力做交叉校验；K2：缺 vendor 关联序列
- * 前置消息），修复路径待固件侧静态定位，先勿再盲试载荷。
- */
-static int sta_add_fmt = 7;
-module_param(sta_add_fmt, int, 0644);
-MODULE_PARM_DESC(sta_add_fmt, "RC-block format in MM_STA_ADD_REQ (7=wide-cut payload, DEFAULT, r26: unknown mask blocks zeroed, survives reconnect+soak+flood; 5=vendor-verbatim payload (r21-r25 default: data path timers out 8-40s after assoc); 0=legacy template baseline; 1=only format byte=2 (r19: KILLS firmware - format byte alone is fatal); 2=full HT block (r17: kills too); 3=fmt0 + rate_map 0x0ff0 + r_idx 4..11; 4=fmt0 + rate_map 0x0ff0 only; 6=max-MCS clamp (r25: dies); 8=mask bisection arm (r26); 11=fmt7 + only block A (+0x04..05 rate_map) refilled - r42, splits the r25 poison block; 12=fmt7 + only blocks B/C (+0x18..1b he_max_ampdu) refilled - r42, the other half; 13=fmt8 + lowest rate map (mcs_max 0, r_idx 4..4, rate_map 0x0010) - r42 rate probe, firmware REJECTS it (no CFM); 14=fmt8 + highest rate map (mcs_max 11, r_idx 4..11, rate_map 0x0ff0) - r42 rate probe, accepted but breaks the data path). r42 verdict: fmt 7/11/12/8/5 ALL survive at ~12 Mbit/s, so the r25 poison-block model is retired; the RC block IS validated by firmware but is NOT the rate lever");
-
-/*
- * r21 实验：关联后补发厂商配置序列（STA_ADD 之后、密钥之前的 8 条消息）。
- * 载荷逐字节来自 2026-10-02 USBPcap 厂商实抓（re/_r21_decode.txt L943-974），
- * 之前从未实现 —— USB 层抓帧（_r21_judge3）显示 AP 发了几百个单播加密帧
- * 固件只交付 3 个，怀疑本序列里有固件 RX/速率配置的缺环。
- * 0=off（DEFAULT，行为不变）；1=在 MM_STA_ADD_CFM status=0 后发序列。
- */
-static int vendor_seq_en;
-module_param(vendor_seq_en, int, 0644);
-MODULE_PARM_DESC(vendor_seq_en, "r21 experiment: replay the vendor post-STA_ADD config sequence (0x001a x4, 0x0054, 0x001e, 0x0020, 0x005a) verbatim (0=off DEFAULT, 1=on)");
-/*
- * 实验开关（默认 0）：**固件密钥（WPA 聋态修复主线）**。
- *
- * 背景（2026-10-01，re/DRIVER_PROGRESS.md 第 19 轮）：驱动无 .set_key ⇒ 从不发
- * MM_KEY_ADD_REQ(0x24) ⇒ WPA 网络下固件没有 PTK/GTK，加密帧全聋（arp_oracle
- * 只在开放网络有效）。用户态已实测定稿 44B 载荷布局（tools/key_add_probe.py，
- * 同日两次实测：组密钥 0xFF 与 pairwise sta_idx=2 均 CFM status=0，
- * hw_key_idx 组=0 / pairwise=18）。
- *
- * 布局（aic8800d80 lmac_msg.h 的 struct mm_key_add_req，44B，见 zt_mac_set_key）：
- *   +0 key_idx  +1 sta_idx  +4 key.length  +8..39 key.material[32]
- *   +40 cipher_suite(WEP40=0 TKIP=1 CCMP=2 WEP104=3 BIP=5)  +41 inst_nbr  +42 spp  +43 pairwise
- *
- * key_rx_en（RX 解密声明臂）：固件装 key 后解密行为的帧形态未知 —— aic8800 同族
- * 固件解密后 IV(8B)/MIC(8B) 仍留在 MPDU 里（aicwf 变体按 decr_status 手工剥），
- * 标准版语义是 DECRYPTED|IV_STRIPPED|MMIC_STRIPPED。臂义见 zt_rx_inject 注释。
- */
-static int key_en = 2;	/* r20 实测定案：固件不做 TX 加密，默认走 mac80211 软加解密 */
-module_param(key_en, int, 0644);
-MODULE_PARM_DESC(key_en, "legacy path only (vendor_ctl=0): 0=off; 1=rwnx 44-byte KEY_ADD (wrong layout for this fw: key/len/cipher land in the wrong bytes, which is why r20 saw no TX crypto); 2=software crypto (default). The vendor_ctl path uses the fw layout with hardware CCMP/GCMP");
-static int hw_gcmp = 1;
-module_param(hw_gcmp, int, 0644);
-MODULE_PARM_DESC(hw_gcmp, "hand GCMP-128/256 and CCMP-256 keys to the firmware (codes 6/7/8; default 1)");
-static int key_rx_en;
-module_param(key_rx_en, int, 0644);
-MODULE_PARM_DESC(key_rx_en, "experimental: RX decryption-claim arm once a key is installed (0=hand frames up untouched, dump via /dev/zt9612; 1=strip 16B CCMP/TKIP IV+MIC + DECRYPTED|IV_STRIPPED|MMIC_STRIPPED; 2=strip nothing + all three flags; 3=strip nothing + DECRYPTED only)");
-
-/*
- * 实验开关（默认 0 = 与 0.3.x 行为完全一致）：**A-MPDU 聚合**。
- *
- * 背景：`re/REPORT_TX_SESSION.md` 指出厂商快路径 = ①固件站点会话 ②描述符带 sta_idx
- * ③聚合（`MM_BA_ADD_REQ` 由 mac80211 的 ampdu_action 触发）。前两步已在
- * `sta_add_en` 里打通，但只带 sta_idx **没有提升吞吐**（见 CHANGELOG）⇒ 本轮补第三步。
- *
- * 打开后会做三件事（都在注册/加载期生效，运行期改无效）：
- *   ① `ieee80211_hw_set(hw, AMPDU_AGGREGATION)` + `hw->max_tx_aggregation_subframes`
- *      —— 此后 **mac80211 自己组 A-MPDU**（见 mac80211.h 对该字段的说明），
- *      驱动从 `ieee80211_tx_dequeue()` 拿到的是**聚合后的 skb**；
- *   ② TX 缓冲从 2 KB 提到 `ZT_AGG_BUF_SIZE`（否则聚合帧会被我们自己的长度检查丢掉）；
- *   ③ 实现 `.ampdu_action`：TX_START 时发 `MM_BA_ADD_REQ`(0x28) 等 CFM 0x29，
- *      成功再回调 `ieee80211_start_tx_ba_cb_irqsafe()`；停止时发 `MM_BA_DEL_REQ`(0x2A)。
- *
- * 用户态已经把两条消息都验证过了（`MM_BA_ADD_CFM` 返回 status=0；`MM_BA_DEL_CFM` 返回 5
- * 但不断言）。**实测结果（2026-09-27 第 6~8 轮，实机）**：链路能真的建立起来 ——
- *   `ampdu_action TX_START: tid=0 ssn=0 buf_size=0` → `BA_ADD: type=0 sta=0 tid=0 A=64 B=0`
- *   → `BA_ADD_CFM: status=0` → `AMPDU operational (tid=0 bufsz=8)`；
- * 前提是**必须同时 `ht_cap_enable=1`**（否则 `ieee80211_aggr_check()` 直接返回，`docs/04` D16），
- * 且 `A`(bufsz) 不能为 0（mac80211 在 TX_START 传 0，照发会让固件断言并 USB 掉线，`docs/04` D15）。
- *
- * **但仍不可用（2026-09-30 前）**：一压流量就崩 —— 网关 ping 丢包 70%、`tools/tx_blast.py`
- * 中位数 3.77 Mbit/s（无聚合时约 12）、期间 2 次 USB 掉线重连。
- *
- * **2026-09-30 定案并修复**：真因不是"mac80211 给了聚合 skb"（它一次只给一个 MPDU），
- * 而是**驱动从不把多个 MPDU 拼进同一次 bulk 传输**。厂商上传抓包显示 EP5 的传输长度是
- * 1608 / 3200 / 4808（= 1/2/3 个自描述单元，非末尾单元固定 1608 字节槽位）⇒
- * A-MPDU 由主机在传输层组，固件只按单元逐个解析。实现见 `zt_tx_agg_send()`。
- */
-static int ampdu_en;
-module_param(ampdu_en, int, 0644);
-MODULE_PARM_DESC(ampdu_en, "experimental: enable A-MPDU aggregation (AMPDU_AGGREGATION + ampdu_action + MM_BA_ADD_REQ, 16KB TX buffer, driver-side multi-MPDU packing per USB transfer); needs ht_cap_enable=1; 0=off (default)");
-static uint agg_stride = ZT_AGG_STRIDE;
-module_param(agg_stride, uint, 0644);
-MODULE_PARM_DESC(agg_stride, "experimental: fixed per-unit slot for non-final units when packing several MPDUs into one bulk transfer (vendor-observed 1608; 0=compact packing)");
-static int agg_dump;
-module_param(agg_dump, int, 0644);
-MODULE_PARM_DESC(agg_dump, "experimental: hexdump the first N aggregated transfers (0=off) to compare byte-for-byte with the vendor capture");
-static int vendor_tmpl;
-module_param(vendor_tmpl, int, 0644);
-MODULE_PARM_DESC(vendor_tmpl, "experimental: use the vendor's exact DATA-frame descriptor template (a +0x02..+0x1b, fa-then-fe seq) and its i16/flen field, instead of the management-frame template; 0=off");
-static int agg_block;
-module_param(agg_block, int, 0644);
-MODULE_PARM_DESC(agg_block, "experimental: keep the BA session (ampdu_en=1) but BLOCK multi-MPDU packing, so data frames still go one-per-bulk (isolates 'BA session' from 'aggregated transfer' as the crash cause); 0=off");
-/*
- * 默认只允许 **1 次** 聚合传输：即 `ampdu_en=1` 时把第一个数据帧按聚合格式发出、
- * 之后立即退回单帧路径。原因：多单元打包目前**必崩**（2026-09-30，见
- * `re/AMPDU_PUSH_STATUS.md`），默认放开会让 `ampdu_en=1` 直接把设备打成挂死态。
- * 要继续做实验就显式调大（`agg_max_xfers=20`）—— 崩了也只会崩一次，不会 crash-loop。
- */
-static int agg_max_xfers = 1;
-module_param(agg_max_xfers, int, 0644);
-MODULE_PARM_DESC(agg_max_xfers, "experimental: stop packing after N aggregated transfers and fall back to one-MPDU-per-bulk (0=unlimited, default 1 = never actually multi-pack); safety valve so a broken packing cannot crash-loop the device");
-static int tx_dump;
-module_param(tx_dump, int, 0644);
-MODULE_PARM_DESC(tx_dump, "experimental: log the first N TX frames handed to the device (len/fc/prot/mcast/eligibility), to see what mac80211 is actually giving us");
-/*
- * 诊断：打印两条 TX 路径的帧数与聚合计数（`txpath=` 行）。
- * 为什么需要：2026-10-01 实测 13k 帧的真实流量下 `tx(agg)` 一次都没出现 ——
- * 说明数据帧主要走**传统 .tx 路径**（zt_mac_tx → z->txq），而聚合分支在 TXQ 路径里。
- * 光看 tx_packets 分不出这件事，必须有这条计数。
- */
-static int tx_diag;
-module_param(tx_diag, int, 0644);
-MODULE_PARM_DESC(tx_diag, "experimental: expose how many frames took the legacy .tx path vs the TXQ path (write 1 to start logging on every wake-up)");
-/*
- * 只把 >= agg_min_len 的帧纳入聚合（**默认 1549**，2026-10-04 r40 起）。
- *
- * r40 定案的硬规则（raw 通道单变量二分 + 驱动两臂交叉验证）：
- *   非末尾单元**声明长度** `hlen = 28 + MPDU`
- *     hlen <= 1576（MPDU <= 1548） -> 固件必断言 `macif.c:1019 scm_admin`
- *     hlen >= 1577（MPDU >= 1549） -> 同样的字节完全无害
- *   厂商抓包里**非末尾单元恒为 hlen 1578（MPDU 1550）**，与我们此前 1500 的阈值
- *   放进来的一堆短帧（例：ICMP 1464 -> MPDU 1542/hlen 1570）正好落在必死侧 ——
- *   这正是"一开聚合设备就断言"的驱动侧真因。
- * 因此阈值取 1549（= 1577 - 28）：只聚合"满尺寸"数据帧，短帧一律走单帧路径。
- * 依据（除上面条文外）：r36/r37 每次致命臂的 aggdump 都是 3192 字节 / hlen 1570；
- * r40-H3 用 1549 阈值在健康链路上跑出 **1206 次聚合传输 / 3499 MPDU / 12 s 零断言**。
- */
-static int agg_min_len = 1549;
-module_param(agg_min_len, int, 0644);
-MODULE_PARM_DESC(agg_min_len, "minimum MPDU length for aggregation (default 1549 = full-size frames only); non-final units declaring a shorter length make the firmware assert macif.c:1019, so shorter frames keep the single-frame path");
-/*
- * 一次传输最多装几个单元。**实测（2026-10-01）**：装 8 个（12832 字节）能跑出
- * 76 Mbit/s，但连续 21 次传输后固件崩（`bulk OUT 失败 (-71)` → USB 掉线）；
- * 而厂商抓包里单次传输**最多 3 个单元 / 4808 字节**。默认取厂商上限 3。
- */
-static int agg_max_units = 3;
-module_param(agg_max_units, int, 0644);
-MODULE_PARM_DESC(agg_max_units, "experimental: max units packed into one bulk transfer (default 3 = the vendor capture's maximum; 8 was measured to work but crashed after ~21 transfers)");
-/*
- * 两次聚合传输之间的最小间隔（微秒）。**实测动机（2026-10-01）**：
- * 崩溃前那几次聚合传输挤在 6 ms 内（我们用同步 usb_bulk_msg 死循环猛灌），
- * 而厂商驱动用的是 URB 队列 + 完成回调，节奏天然受硬件约束。
- * 先加一个"节流"旋钮验证"灌太快把固件/USB 打崩"这个假设。
- */
-static int agg_gap_us;
-module_param(agg_gap_us, int, 0644);
-MODULE_PARM_DESC(agg_gap_us, "experimental: minimum microseconds between aggregated bulk transfers (0 = unrestricted; use to test whether pacing prevents the firmware crash)");
-
-/*
- * r43：**聚合拥塞预测**（r41 预登记的下一步，本轮实现）。
- *
- * 背景（r41/r42 实测）：聚合在 TCP（有背压）下能长跑（r42 实测 10,930 次聚合
- * 传输零断言），但在**无流控的 UDP 满压**下仍会打死设备：r34 观察到 bulk 耗时
- * 从 113 µs 爬到 2.7 ms 后死亡，r42 的 UDP 臂则在供应侧从 1500 pps 塌到 583 pps
- * 之后进入 `-110` → USB 重枚举。
- * ⇒ **bulk 耗时是"设备正在堵"的先行指标**：它上升说明固件/USB 侧排队变深。
- *
- * 做法（本组参数）：每次聚合 bulk 之后，若耗时 ≥ `agg_pred_us`（默认 0 = 关闭，
- * 行为与之前完全一致），就进入 `agg_pred_cool_ms` 的**冷却期**：这期间**不再打包**，
- * 所有帧退回已证稳定的单帧路径；冷却期过后自动恢复打包。
- * 与 r40 的 `agg_stop` 的分工：`agg_stop` 是"已经失败"后的硬停（要等新 BA 会话），
- * 本组是"还没失败但征兆已现"的**提前降级**，用来避免把 `-71` 升级成 `-110`。
- *
- * 判据（上机时）：UDP 满压臂在 `agg_pred_us>0` 下**不再出现 USB 重枚举**，
- * 且吞吐不塌（降级到单帧后仍能跑 ~15 Mbit/s）。
- */
-static int agg_pred_us;
-module_param(agg_pred_us, int, 0644);
-MODULE_PARM_DESC(agg_pred_us, "experimental: congestion predictor - if an aggregated bulk takes >= this many microseconds, stop packing for agg_pred_cool_ms; 0=off (default, behaviour unchanged); r34 measured bulk latency creeping 113us -> 2.7ms before death");
-
-static int agg_pred_cool_ms = 100;
-module_param(agg_pred_cool_ms, int, 0644);
-MODULE_PARM_DESC(agg_pred_cool_ms, "experimental: cooldown in milliseconds applied after the congestion predictor fires (default 100); during it all frames take the proven single-frame path, packing resumes automatically afterwards");
-
-/*
- * r38：`MM_BA_ADD_REQ` 的载荷布局选择。
- *
- * 动机（r36/r37 定案后的头号候选）：厂商实抓的 BA_ADD 是 **7 字节**
- * {sta,tid,?,A:u16,B:u16}，而我们一直按 aic8800 SDK 的 **8 字节**
- * {type,sta,tid,pad,A:u16,B:u16} 发。若固件按 7 字节解析我们的 8 字节，
- * 它读到的会是 sta=0、tid=sta_idx、A=0x4000（=16384，荒谬窗口）——
- * 而"固件一开始真的用这个窗口组 A-MPDU 就断言 macif.c:1019"正好能被它解释。
- * 0 = 8 字节（现状，默认，行为与之前完全一致）；1 = 7 字节（厂商实抓布局）。
- */
-static int ba_add_fmt;
-module_param(ba_add_fmt, int, 0644);
-MODULE_PARM_DESC(ba_add_fmt, "experimental: MM_BA_ADD_REQ payload layout; 0=8B {type,sta,tid,pad,u16 A,u16 B} SDK layout (default), 1=7B vendor-captured layout {sta,tid,pad,u16 A,u16 B}");
 
 struct zt_tim_req { u8 vif, set; u16 aid; };
 
@@ -669,6 +193,7 @@ struct zt_dev {
 
 	struct urb		*rx_urb;
 #define ZT_RX_URBS_MAX	64
+#define ZT_RX_URBS	16	/* bulk-IN reads kept in flight (vendor pool 0x180) */
 	struct urb		*rx_urbs[ZT_RX_URBS_MAX];
 	int			rx_n;
 	atomic_t		rx_pending;
@@ -1200,689 +725,6 @@ static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen
 	return -ETIMEDOUT;
 }
 
-static void zt_vendor_seq(struct zt_dev *z);
-
-/*
- * MM_STA_ADD_REQ(0x0A) 的 48 字节载荷模板。
- *
- * 偏移与语义来自 `re/REPORT_STA_ADD_STRUCT.md`（指令级逆向：RC 字段在**头部**
- * +0x00~+0x13，尾部 +0x14~+0x2F 是 A-MPDU 上限/标志/站点键），
- * 数值来自 2026-09-27 的**用户态实测**（`tools/sta_add_probe.py --layout rc --format 0`）：
- * 固件回了 `MM_STA_ADD_CFM(0x0B)` = `{sta_idx, pm_state, status}` 且 status=0，
- * 链路与上网不受影响（复现两次，sta_idx=0 / 1）。
- *
- *   +0x00 format=0（**关键**：早期发 2 会被固件在 rc.c:676 断言）
- *   +0x01 mcs_max=7   +0x02 r_idx_min=0   +0x03 r_idx_max=7
- *   +0x04 rate_map[4]=ff 00 00 00         +0x08 rate_map_l(u16)=0x00ff
- *   +0x0a bw_max=0    +0x0b no_ss=1       +0x0c short_gi=0
- *   +0x14 flags=0     +0x18 he_max_ampdu=0x000FFFFF
- *   +0x1c vht_max_ampdu=0x1FFF            +0x24 ht_max_ampdu=0x1FFF
- *   +0x2a AID=0（逆向指向 params+0x1c=AID；实测填 0 即可被接受，故暂不填 aid）
- *   +0x2c min_ampdu=1 +0x2d 站点键=0
- *
- * 仍未证实的只有"哪些字段会被固件严格校验"：本模板是**实测可用**的那一份，
- * 改任何一个字节都要按"一次一个变量 + 看 0x0B / 0x0600"重新验证。
- */
-#define ZT_STA_ADD_LEN	48
-/*
- * fmt=5：**厂商驱动 2026-10-02 实抓的逐字节真载荷**（USBPcap，宿主机 SS 关联
- * TP-LINK_85E8 全程，re/_r21_decode.txt L939-942）。CFM {sta_idx=3, pm_state=0x13,
- * status=0}，随后 DHCP/ARP/ping 全通 —— 这是唯一一份"固件必收"的 RC 登记。
- * 与 legacy 模板的关键差异：format=5（非 0 非 2！r17/r19 盲试必死的真因）、
- * mcs_max=11（HE）、r_idx 4..11、rate_map=0xfffa/0x0ff0、bw_max=2(80MHz)、
- * short_gi=1、he_max_ampdu=0x7fffff、vht_max_ampdu=0xfffff、ht_max_ampdu=0xffff、
- * min_ampdu=0。两个运行时字段：+0x14 u16 AID（实抓 38 = AP 实派）、+0x26 BSSID。
- */
-static const u8 zt_sta_add_v5[ZT_STA_ADD_LEN] = {
-	0x05, 0x0b, 0x04, 0x0b, 0xfa, 0xff, 0x00, 0x00,
-	0xf0, 0x0f, 0x02, 0x01, 0x01, 0x00, 0x01, 0x00,
-	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-	0xff, 0xff, 0x7f, 0x00, 0xff, 0xff, 0x0f, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-};
-
-static const u8 zt_sta_add_tmpl[ZT_STA_ADD_LEN] = {
-	0x00, 0x07, 0x00, 0x07, 0xff, 0x00, 0x00, 0x00,
-	0xff, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0xff, 0xff, 0x0f, 0x00, 0xff, 0x1f, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0xff, 0x1f, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-};
-
-/*
- * 关联后发 MM_STA_ADD_REQ，并记下 CFM 返回的 sta_idx 供描述符使用。
- * 约定：① 调用者处于进程上下文（bss_info_changed 是），本函数会睡眠等 CFM；
- *       ② 心跳在本函数内部维持（与 zt_cmd_fifo 同）；
- *       ③ 与并发扫描的 zt_cmd_fifo 争抢 kfifo 的风险存在（实验开关，默认关）。
- */
-static void zt_sta_add(struct zt_dev *z, u16 aid, const u8 *bssid)
-{
-	/* 载荷从模板拷贝再改写：sta_add_fmt=2 时只动 RC 块 8 个字节（一次一个变量）。 */
-	u8 pl[ZT_STA_ADD_LEN];
-	u8 resp[8];
-	u16 rlen = 0;
-
-	/* r20 修复：同 BSSID 复用旧固件会话（见 sta_reuse 说明） */
-	if (sta_reuse && z->sta_valid &&
-	    ether_addr_equal(bssid, z->sta_bssid)) {
-		z->sta_aid = aid;
-		z->sta_add_ok++;
-		dev_info(&z->intf->dev,
-			 "STA_REUSE: sta_idx=%u kept (aid=%u, no MM_STA_ADD sent)\n",
-			 z->sta_idx, aid);
-		return;
-	}
-
-	z->sta_aid = aid;
-	memcpy(z->sta_bssid, bssid, sizeof(z->sta_bssid));
-
-	memcpy(pl, zt_sta_add_tmpl, sizeof(pl));
-	if (sta_add_fmt == 1) {
-		/*
-		 * 第 19 轮单变量臂：只把 format 字节改成 2，其余 47 字节与
-		 * legacy 模板逐位相同。判别第 17 轮的死亡到底来自
-		 * "format 字节本身"还是"RC 块内容（r_idx/rate_map）"。
-		 * 第 17 轮两臂同时改了 7~8 字节（format+r_idx+rate_map+flags），
-		 * 单变量归因从未做过。
-		 */
-		pl[0] = 0x02;
-	} else if (sta_add_fmt == 2) {
-		/*
-		 * HT 登记版（re/REPORT_STA_ADD_STRUCT.md §3.2/§6.2）：
-		 *   +0x00 format=2 (HT)；+0x02/03 r_idx=4/4（位图最低置位位，
-		 *   打包器恒等写入）；+0x04..07 rate_map[0..1]=0x0ff0；
-		 *   +0x08/09 rate_map_l=0x0ff0（band==1 ⇒ 位图<<4，5G OFDM 位 4..11）。
-		 *   +0x14 flags=0x04 —— §2.3 证据级公式：flags = (params+0x22?2:0) |
-		 *   (params+0x38?4:0) | (params+0x48?0x20:0)，params+0x38 是 format=2
-		 *   的同一判据 ⇒ HT 站点必带 bit2。
-		 * 其余字节（mcs_max=7、bw_max=0、no_ss=1、A-MPDU 上限…）与实测可用
-		 * 的 legacy 模板逐位相同。no_ss 语义=速率图最高非 0 字节下标，
-		 * 0x0ff0 ⇒ 1，与模板值恰好自洽；ldpc(+0x13) 保守填 0。
-		 * 第 17 轮两臂（flags=0 / flags=0x04）实测固件均当场挂（-71 boot
-		 * failed、STA_ADD no CFM），载荷细节仍不自洽，详见注释开头。
-		 */
-		pl[0] = 0x02;	/* format=2 (HT) */
-		pl[2] = 0x04;	/* r_idx_min = 4 */
-		pl[3] = 0x04;	/* r_idx_max = 4 */
-		pl[4] = 0xf0;	/* rate_map[0..1] = 0x0ff0 */
-		pl[5] = 0x0f;
-		pl[8] = 0xf0;	/* rate_map_l = 0x0ff0 */
-		pl[9] = 0x0f;
-		pl[0x14] = 0x04;	/* flags bit2 = HT（§2.3 证据级公式） */
-	} else if (sta_add_fmt == 3) {
-		/*
-		 * 第 19 轮臂：format 字节保持 0（legacy 路径），只把速率位图
-		 * 换成 5G OFDM 一致形态：rate_map(+0x04..05/+0x08..09)=0x0ff0，
-		 * r_idx_min/max=4/11（=0x0ff0 的最低/最高置位位；第 17 轮写
-		 * 4/4 与位图自相矛盾）。E1 已证 format=2 单字节致死 ⇒ 厂商
-		 * 真实关联不可能发 format=2，修复杠杆在 format=0 的速率位图。
-		 * 判据：若被接受且 MCS 单播 RX 复活 ⇒ 根因=固件把 STA_ADD
-		 * RC 位图当 RX 速率接受过滤器（#MCS-RX-DEAF 闭合）。
-		 */
-		pl[2] = 0x04;
-		pl[3] = 0x0b;
-		pl[4] = 0xf0;
-		pl[5] = 0x0f;
-		pl[8] = 0xf0;
-		pl[9] = 0x0f;
-	} else if (sta_add_fmt == 4) {
-		/* fmt=0 + 仅 rate_map=0x0ff0，r_idx 保持模板 0..7（更保守）。 */
-		pl[4] = 0xf0;
-		pl[5] = 0x0f;
-		pl[8] = 0xf0;
-		pl[9] = 0x0f;
-	} else if (sta_add_fmt == 5) {
-		/*
-		 * 厂商逐字节真载荷（见 zt_sta_add_v5 注释）：基表 v5 +
-		 * 两个运行时字段 —— AID u16@+0x14（厂商实抓 38，随关联变化）、
-		 * BSSID 6B@+0x26（当前关联的 AP）。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 6) {
-		/*
-		 * R15（r25 健康链路二分第一臂）：fmt=5 + max-MCS 钳位。
-		 * SDK 语义（aic8800_fdrv）：+0x01 = 速率表最高 MCS（0x0b = HE
-		 * MCS11）。假说：炸弹 = 固件 RC 爬到 MCS8-11 后进入无效状态。
-		 * 实测（R15）：PRE 0% → round 2 死，与 R11 同时刻 ⇒ 速率档排除。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		pl[0x01] = 0x07;
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 7) {
-		/*
-		 * R16（二分第二臂，宽切除）：fmt=5 保留"速率核"（format/max-mcs/
-		 * r_idx/0x0ff0 位图/NSS 小整数/AID/BSSID），清零全部未知掩码：
-		 * +0x04..05(0xfffa)、+0x18..0x1f(ffff 007f ffff 0fff)、+0x24..25(ffff)。
-		 * 实测（R16）：PRE 0% + 5min 全程存活，census tail `00 3A`×60、
-		 * B 活跃（61→562）⇒ 炸弹在被清零的掩码块内，且清零后固件进入
-		 * 稳定工作态（tail 状态码 3A ≠ 已知健康 7A，语义未解但稳定）。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		pl[0x04] = 0;
-		pl[0x05] = 0;
-		memset(pl + 0x18, 0, 8);
-		pl[0x24] = 0;
-		pl[0x25] = 0;
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 8) {
-		/*
-		 * R17（掩码块二分，前半回填）：恢复 +0x04..05(0xfffa) 与
-		 * +0x18..0x1b(ff ff 7f 00)，+0x1c..0x1f 与 +0x24..25 保持清零。
-		 * 判据：死 ⇒ 毒物 ∈ {A:+0x04..05, B:+0x18..19, C:+0x1a..1b}；
-		 * 活 ⇒ 毒物 ∈ {D:+0x1c..1d, E:+0x1e..1f, F:+0x24..25}。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		memset(pl + 0x1c, 0, 4);
-		pl[0x24] = 0;
-		pl[0x25] = 0;
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 9) {
-		/*
-		 * r38（安全块回填臂一）：fmt=7 + 只回填 F 块 +0x24..25（模板 0xffff）。
-		 * r25-R17 只证明毒物在 {A:+0x04..05, B:+0x18..19, C:+0x1a..1b}，
-		 * D/E/F 三块从未被单独回填过 ⇒ 本臂保持数据面存活，用来单变量回答
-		 * "0x0600 断言是否与 F 块有关"。判据必须带 agg_multi>0 才算数。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		pl[0x04] = 0;
-		pl[0x05] = 0;
-		memset(pl + 0x18, 0, 8);
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 10) {
-		/*
-		 * r38（安全块回填臂二）：fmt=7 + 只回填 D/E 块 +0x1c..1f。
-		 * 同上，数据面应存活；单变量回答断言与 D/E 块是否有关。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		pl[0x04] = 0;
-		pl[0x05] = 0;
-		memset(pl + 0x18, 0, 4);
-		pl[0x24] = 0;
-		pl[0x25] = 0;
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 11) {
-		/*
-		 * r42（致命块二分第一臂）：fmt=7 + **只回填 A 块** +0x04..05
-		 * （模板 0xfffa）。
-		 *
-		 * 为什么做这一刀：r42 已把真实端到端上传测出来（5GHz 单帧
-		 * 14.15 Mbit/s），并判定 ~15 Mbit/s 就是设备/空口上限
-		 * （UDP 稳态 15.0，TCP 已达其 94%）⇒ 主线是固件选的速率。
-		 * 固件选速的唯一已知入口就是本 RC 块；fmt=5 → fmt=7 的差别
-		 * 正是把 `+0x04..05`（rate_map）、`+0x18..1f`、`+0x24..25`
-		 * 清零，而速率的位图恰好落在被清零的 A 块里。所以要先知道
-		 * 哪块是 r25 那个"登记后 8~40 s 定时死亡"的毒物。
-		 *
-		 * 已知边界：fmt=8（回填 A 与 B 两块）**必死** ⇒ 毒物在
-		 * {A, B/C} 三者之一（r25/R17）。本臂与 fmt=12 把它拆成两半：
-		 * 本臂 = A 单独（速率位图）；fmt=12 = B/C 单独（ampdu 掩码）。
-		 *
-		 * 判据（按序读，且**必须带功能性吞吐**，否则无判决力）：
-		 *   ① 存活 ≥ 5 min 且 ping 0% ⇒ 该块不是毒物；
-		 *   ② 端到端吞吐 > 单帧基线 14.15 ⇒ 速率位图确实拉高速率。
-		 * 若当场死 ⇒ 毒物 = A ⇒ 速率须保持清零，提速另找安全子集
-		 * （例如只回填 rate_map_l +0x08..09）。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		memset(pl + 0x18, 0, 8);
-		pl[0x24] = 0;
-		pl[0x25] = 0;
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 12) {
-		/*
-		 * r42（致命块二分第二臂）：fmt=7 + **只回填 B/C 块** +0x18..1b
-		 * （模板 `ff ff 7f 00` = he_max_ampdu 0x007fffff）；
-		 * A 块（rate_map）与 D/E/F 一律保持清零。
-		 *
-		 * 判据：存活 ⇒ 毒物不在 B/C；当场死 ⇒ 毒物 ∈ {B,C}，
-		 * 那么 A 块（速率位图）就是安全的，fmt=11 那条路直接成立。
-		 * 两臂合起来把 r25 留下的"三块之一"缩到单块。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		memset(pl + 0x04, 0, 4);
-		memset(pl + 0x1c, 0, 4);
-		pl[0x24] = 0;
-		pl[0x25] = 0;
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 13) {
-		/*
-		 * r42（速率可控性探测器，**最有信息量的一刀**）：fmt=8 + 把
-		 * 速率位图压到**最低档**。
-		 *
-		 * 为什么需要它：r42 实测 fmt=7/11/12/8/5 **全部存活**，吞吐都在
-		 * 12~13 Mbit/s（差异在噪声内）⇒ 会话载荷里的掩码块**都不是**
-		 * r25 记录的"登记后 8~40 s 定时死亡"毒物（那套归因在今天的
-		 * 关联流程下不复现）。字节既安全，就该问更根本的问题：
-		 * **RC 块到底有没有在控制固件选速？**
-		 * 做法 = 反向探测：fmt=8（三块全回填、已证存活）把速率位图
-		 * `rate_map/rate_map_l` 从 `0x0ff0/0xfffa` 压成**只留最低一档**
-		 * （`0x0010/0x0010`，即 5G 的 r_idx=4 = 6 Mbit/s OFDM），并把
-		 * `mcs_max` 压到 0、`r_idx_min/max` = 4/4。
-		 * 判读（**必须带端到端吞吐**）：
-		 *   吞吐显著下降（如 ≲ 7 Mbit/s）⇒ **RC 块确实在控制速率**，
-		 *   那么反向把它调到高档就能提速（下一条主线）；
-		 *   吞吐不变（仍 ~12）⇒ RC 块对速率**无影响**，固件另有一套
-		 *   自适应（`ARRM`），"靠 STA_ADD 提速"这条路应当放弃，
-		 *   转而去找固件侧真正的速率配置通道（或接受当前上限）。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		pl[0x01] = 0x00;	/* mcs_max = 0 */
-		pl[0x02] = 0x04;	/* r_idx_min = 4 */
-		pl[0x03] = 0x04;	/* r_idx_max = 4 */
-		pl[0x04] = 0x10;	/* rate_map[0..1] = 0x0010（仅 5G r_idx 4） */
-		pl[0x05] = 0x00;
-		pl[0x08] = 0x10;	/* rate_map_l = 0x0010 */
-		pl[0x09] = 0x00;
-		memset(pl + 0x1c, 0, 4);
-		pl[0x24] = 0;
-		pl[0x25] = 0;
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	} else if (sta_add_fmt == 14) {
-		/*
-		 * r42（速率可控性探测器·高档）：与 fmt=13 完全对称，
-		 * 只把速率位图抬到**最高档**：r_idx 4..11 + rate_map=0x0ff0
-		 * + mcs_max=11（HE），bw_max 保持模板 2。
-		 * 与 fmt=13 成对读：若 13 慢、14 快 ⇒ RC 块可控且高档可用；
-		 * 若两者都 ~12 ⇒ 速率不受 RC 块控制（同 fmt=13 判读二）。
-		 */
-		memcpy(pl, zt_sta_add_v5, sizeof(pl));
-		pl[0x01] = 0x0b;	/* mcs_max = 11 (HE) */
-		pl[0x02] = 0x04;	/* r_idx_min = 4 */
-		pl[0x03] = 0x0b;	/* r_idx_max = 11 */
-		pl[0x04] = 0xf0;	/* rate_map[0..1] = 0x0ff0 */
-		pl[0x05] = 0x0f;
-		pl[0x08] = 0xf0;	/* rate_map_l = 0x0ff0 */
-		pl[0x09] = 0x0f;
-		memset(pl + 0x1c, 0, 4);
-		pl[0x24] = 0;
-		pl[0x25] = 0;
-		put_unaligned_le16(aid, pl + 0x14);
-		memcpy(pl + 0x26, bssid, ETH_ALEN);
-	}
-
-	if (zt_cmd_fifo_resp(z, 0x000a, pl, ZT_STA_ADD_LEN,
-			     0x000b, 1000, resp, &rlen)) {
-		z->sta_add_fail++;
-		dev_warn(&z->intf->dev,
-			 "STA_ADD: no CFM (fmt=%d, see re/REPORT_STA_ADD_LAYOUT.md)\n",
-			 sta_add_fmt);
-		return;
-	}
-	/*
-	 * 厂商侧解包顺序（re/REPORT_TX_SESSION.md §1）：out[0]=cfm[2]=status、
-	 * out[1]=cfm[0]=sta_idx、out[2]=cfm[1]=pm_state —— 仍待抓包复核。
-	 */
-	if (rlen >= 3 && resp[2] == 0) {
-		z->sta_idx = resp[0];
-		z->sta_valid = true;
-		z->sta_add_ok++;
-		dev_info(&z->intf->dev,
-			 "STA_ADD_CFM: status=0 sta_idx=%u pm_state=%u (aid=%u fmt=%d)\n",
-			 z->sta_idx, resp[1], aid, sta_add_fmt);
-		if (vendor_seq_en)
-			zt_vendor_seq(z);
-		return;
-	}
-	z->sta_add_fail++;
-	dev_warn(&z->intf->dev, "STA_ADD_CFM: unexpected result (len=%u status=%u)\n",
-		 rlen, rlen >= 3 ? resp[2] : 0xff);
-}
-
-/*
- * r21：关联后的厂商配置序列（MM_STA_ADD_CFM 之后、4-way 密钥之前）。
- * 厂商时序（re/_r21_decode.txt L943-974，每条都等到空 CFM 才发下一条）：
- *   0x001a "00 03 00 11 f2 02 00"  → 0x001b
- *   0x001a "00 02 00 12 e2 05 00"  → 0x001b
- *   0x001a "00 01 00 12 02 00 00"  → 0x001b
- *   0x0054 16B 门限四元组           → 0x0055
- *   0x001a "00 00 00 17 02 00 00"  → 0x001b
- *   0x001e "00 01 01 00"           → 0x001f
- *   0x0020 "09"                    → 0x0021
- *   0x005a "00 3f 01 00 00"        → 0x005b
- * 语义未逆向（疑似速率表槽 3..0 写入 + RSSI/CCA 门限 + RX 能力开关），
- * 先逐字节照抄验证"补齐序列是否治 MCS RX"。
- */
-static void zt_vendor_seq(struct zt_dev *z)
-{
-	static const u8 a1[7] = { 0x00, 0x03, 0x00, 0x11, 0xf2, 0x02, 0x00 };
-	static const u8 a2[7] = { 0x00, 0x02, 0x00, 0x12, 0xe2, 0x05, 0x00 };
-	static const u8 a3[7] = { 0x00, 0x01, 0x00, 0x12, 0x02, 0x00, 0x00 };
-	static const u8 a4[7] = { 0x00, 0x00, 0x00, 0x17, 0x02, 0x00, 0x00 };
-	static const u8 m54[16] = {
-		0x62, 0x32, 0xff, 0x00, 0x42, 0x43, 0xff, 0x00,
-		0x03, 0xa4, 0xff, 0x00, 0x27, 0xa4, 0xff, 0x00,
-	};
-	static const u8 m1e[4] = { 0x00, 0x01, 0x01, 0x00 };
-	static const u8 m20[1] = { 0x09 };
-	static const u8 m5a[5] = { 0x00, 0x3f, 0x01, 0x00, 0x00 };
-	int fail = 0;
-
-	fail += zt_cmd_fifo(z, 0x001a, a1, 7, 0x001b, 500) ? 1 : 0;
-	fail += zt_cmd_fifo(z, 0x001a, a2, 7, 0x001b, 500) ? 1 : 0;
-	fail += zt_cmd_fifo(z, 0x001a, a3, 7, 0x001b, 500) ? 1 : 0;
-	fail += zt_cmd_fifo(z, 0x0054, m54, 16, 0x0055, 500) ? 1 : 0;
-	fail += zt_cmd_fifo(z, 0x001a, a4, 7, 0x001b, 500) ? 1 : 0;
-	fail += zt_cmd_fifo(z, 0x001e, m1e, 4, 0x001f, 500) ? 1 : 0;
-	fail += zt_cmd_fifo(z, 0x0020, m20, 1, 0x0021, 500) ? 1 : 0;
-	fail += zt_cmd_fifo(z, 0x005a, m5a, 5, 0x005b, 500) ? 1 : 0;
-
-	if (fail)
-		dev_warn(&z->intf->dev,
-			 "VENDOR_SEQ: %d/8 steps failed (see kfifo timeout logs)\n", fail);
-	else
-		dev_info(&z->intf->dev,
-			 "VENDOR_SEQ: 8/8 steps ok (post-STA_ADD vendor sequence)\n");
-}
-
-/*
- * 断开时发 MM_STA_DEL_REQ(0x0C)，把固件站点表里的槽位还回去。
- *
- * 布局证据（2026-10-01，厂商驱动指令级逆向 re/_sess13c.txt）：
- *   rwnx_send_sta_del @ 0x140006f20 —— msg_alloc(id=0x0C) 后**只写
- *   payload[0] = sta_idx**，同步发送等 CFM 0x0D（MM_STA_DEL_CFM），不取出参。
- *   ⇒ 载荷 = 1 字节 sta_idx。
- *
- * 动机（2026-10-01 聚合死亡取证）：固件每次关联分配一个新 sta_idx（实测
- * 0,2,3,…,9 单调递增），不发 0x0C 表格只增不减 ⇒ 耗尽后 STA_ADD_CFM status=1
- * ⇒ sta_valid=false ⇒ BA 建不起来 ⇒ 无固件会话却仍打多单元传输 ⇒ macif.c:1019
- * 断言（re/AMPDU_PUSH_STATUS.md 第 12 轮取证链）。
- *
- * 注：厂商 Windows 驱动里 rwnx_send_sta_del **零引用**（死代码），它的清理策略
- * 未知；我们按协议语义发。若固件不认（CFM 超时/status≠0）也不影响断开流程 ——
- * 本地状态照清，下次关联重试；CFM 结果打进 dmesg 供验证臂对拍。
- */
-static void zt_sta_del(struct zt_dev *z)
-{
-	u8 resp[4];
-	u16 rlen = 0;
-	u8 idx;
-
-	if (!z->sta_valid)
-		return;
-	/* r20 修复：保留固件会话供重连复用（见 sta_del_en 说明） */
-	if (!sta_del_en) {
-		dev_info(&z->intf->dev,
-			 "STA_DEL: skipped (sta_del_en=0, keeping sta_idx=%u)\n",
-			 z->sta_idx);
-		return;
-	}
-	idx = z->sta_idx;
-	/* 会话没了 ⇒ BA 也没了（防 TX_STOP 没来得及走时的悬挂 ba_valid） */
-	z->sta_valid = false;
-	z->ba_valid = false;
-	z->key_installed = false;	/* 固件 key 与会话绑定，一并失效 */
-	z->sta_idx = 0;
-
-	if (zt_cmd_fifo_resp(z, 0x000c, &idx, 1, 0x000d, 500, resp, &rlen)) {
-		dev_warn(&z->intf->dev,
-			 "STA_DEL: no CFM for sta_idx=%u (slot may not be freed)\n",
-			 idx);
-		return;
-	}
-	dev_info(&z->intf->dev, "STA_DEL_CFM: sta_idx=%u status=%u (len=%u)\n",
-		 idx, rlen >= 1 ? resp[0] : 0xff, rlen);
-}
-
-/*
- * NL80211 cipher（WLAN_CIPHER_SUITE_*，linux/ieee80211.h）→ 固件
- * mac_cipher_suite（aic8800d80 lmac_mac.h 原文：WEP40=0 TKIP=1 CCMP=2
- * WEP104=3 WPI=4 BIP_CMAC_128=5）。0xff = 不支持，让 mac80211 走软件加密。
- */
-static u8 zt_cipher_fw(u32 cipher)
-{
-	switch (cipher) {
-	case WLAN_CIPHER_SUITE_WEP40:		return 0;
-	case WLAN_CIPHER_SUITE_TKIP:		return 1;
-	case WLAN_CIPHER_SUITE_CCMP:		return 2;
-	case WLAN_CIPHER_SUITE_WEP104:		return 3;
-	case WLAN_CIPHER_SUITE_AES_CMAC:	return 5;
-	default:				return 0xff;
-	}
-}
-
-/*
- * .set_key → MM_KEY_ADD_REQ(0x24)，等 CFM 0x25 {u8 status; u8 hw_key_idx}。
- *
- * 44B 载荷 = struct mm_key_add_req（aic8800d80 lmac_msg.h，用户态实测定稿
- * 2026-10-01：组密钥与 pairwise 两次 CFM status=0，tools/key_add_probe.py）：
- *   +0 key_idx   mac80211 的 key->keyidx（组/默认密钥才有效）
- *   +1 sta_idx   pairwise=z->sta_idx（STA_ADD CFM 分配）；组密钥 0xFF
- *   +4 key.length  ≤32（MAC_SEC_KEY_LEN；TKIP 32B 按 mac80211 原布局直转，
- *                  与厂商 rwnx_send_key_add 的 memcpy 语义一致）
- *   +8..39 key.material
- *   +40 cipher_suite   +41 inst_nbr(vif_idx，单 vif=0)   +42 spp=0   +43 pairwise
- *
- * 时序：mac80211 在 4-way EAPOL 之后调 set_key（进程上下文，可睡眠）；
- * pairwise 必须在 STA_ADD 建立会话之后（z->sta_valid）。
- *
- * DISABLE_KEY → MM_KEY_DEL_REQ(0x26)，载荷 = **1 字节 hw_key_idx**（厂商
- * rwnx_send_key_del 逐字确认：`key_del_req->hw_key_idx = hw_key_idx;` 且 CFM
- * 0x27 不取出参）—— 与 zt_sta_del 的 1 字节形态同型。hw_key_idx 来自本会话
- * KEY_ADD_CFM；无会话记录时静默跳过。
- */
-static bool vendor_ctl = true;
-module_param(vendor_ctl, bool, 0444);
-MODULE_PARM_DESC(vendor_ctl, "vendor (ztop) control path for bss/sta/key/edca/tim (default 1)");
-static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
-			    struct ieee80211_vif *vif, struct ieee80211_sta *sta,
-			    struct ieee80211_key_conf *key);
-static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-				  struct ieee80211_bss_conf *info, u64 changed);
-
-static int zt_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
-			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
-			  struct ieee80211_key_conf *key)
-{
-	struct zt_dev *z = *(struct zt_dev **)hw->priv;
-#define ZT_KEY_ADD_LEN	44
-	u8 pl[ZT_KEY_ADD_LEN];
-	u8 resp[8];
-	u16 rlen = 0;
-	u8 sta_idx, cipher, pairwise, klen;
-	int ret;
-
-	if (vendor_ctl)
-		return zt_v_mac_set_key(hw, cmd, vif, sta, key);
-	if (!key_en)
-		return -EOPNOTSUPP;
-
-	/* key_en=2：软件加密隔离臂。整套 key 交给 mac80211 软加/解密
-	 * （TX 出驱前已加密、RX 密文上交由 mac80211 解）——用于判定
-	 * "固件 TX 不加密" 是否为 WPA 聋态根因（re/DRIVER_PROGRESS.md r20）。
-	 * 注意 key_rx_en 必须为 0（密文原样上交，不加 DECRYPTED 标志）。 */
-	if (key_en == 2) {
-		z->key_sw_skip++;
-		return -EOPNOTSUPP;
-	}
-
-	cipher = zt_cipher_fw(key->cipher);
-	if (cipher == 0xff) {
-		dev_info_ratelimited(&z->intf->dev,
-				     "KEY: cipher %#010x unsupported -> software\n",
-				     key->cipher);
-		return -EOPNOTSUPP;
-	}
-
-	if (cmd == DISABLE_KEY) {
-		u8 resp2[4];
-		u16 rlen2 = 0;
-
-		if (!z->key_installed) {
-			z->key_del_skip++;
-			return 0;
-		}
-		ret = zt_cmd_fifo_resp(z, 0x0026, &z->key_hw_idx, 1,
-				       0x0027, 300, resp2, &rlen2);
-		if (ret) {
-			dev_warn(&z->intf->dev,
-				 "KEY_DEL: no CFM for hw_key_idx=%u\n",
-				 z->key_hw_idx);
-			return 0;	/* 删除失败不上抛（mac80211 仍会拆 key） */
-		}
-		dev_info(&z->intf->dev, "KEY_DEL_CFM: hw_key_idx=%u status=%u\n",
-			 z->key_hw_idx, rlen2 >= 1 ? resp2[0] : 0xff);
-		z->key_installed = false;
-		return 0;
-	}
-
-	if (sta) {
-		if (!z->sta_valid) {
-			dev_warn(&z->intf->dev,
-				 "KEY_ADD: pairwise but no sta session (sta_idx=0) -> software\n");
-			return -EOPNOTSUPP;
-		}
-		sta_idx = z->sta_idx;
-		pairwise = 1;
-	} else {
-		sta_idx = 0xFF;		/* 组/默认密钥约定（rwnx_send_key_add） */
-		pairwise = 0;
-	}
-
-	klen = min_t(u8, key->keylen, 32);
-	memset(pl, 0, sizeof(pl));
-	pl[0] = key->keyidx;
-	pl[1] = sta_idx;
-	pl[4] = klen;
-	memcpy(&pl[8], key->key, klen);
-	pl[40] = cipher;
-	pl[41] = 0;		/* inst_nbr = vif_idx（本驱动单 vif） */
-	pl[42] = 0;		/* spp */
-	pl[43] = pairwise;
-
-	ret = zt_cmd_fifo_resp(z, 0x0024, pl, sizeof(pl), 0x0025, 300, resp, &rlen);
-	if (ret) {
-		z->key_add_fail++;
-		dev_warn(&z->intf->dev,
-			 "KEY_ADD: no CFM (sta=%u pair=%u cipher=%u klen=%u idx=%u)\n",
-			 sta_idx, pairwise, cipher, klen, key->keyidx);
-		return -EIO;
-	}
-	if (rlen < 2 || resp[0] != 0) {
-		z->key_add_fail++;
-		dev_warn(&z->intf->dev,
-			 "KEY_ADD_CFM: status=%u (len=%u sta=%u pair=%u cipher=%u)\n",
-			 rlen >= 1 ? resp[0] : 0xff, rlen, sta_idx, pairwise, cipher);
-		return -EIO;
-	}
-
-	z->key_add_ok++;
-	z->key_installed = true;
-	z->key_cipher_fw = cipher;
-	z->key_hw_idx = resp[1];
-	key->hw_key_idx = resp[1];
-	dev_info(&z->intf->dev,
-		 "KEY_ADD_CFM: status=0 hw_key_idx=%u (sta_idx=%u pair=%u cipher=%u klen=%u idx=%u)\n",
-		 resp[1], sta_idx, pairwise, cipher, klen, key->keyidx);
-	return 0;
-#undef ZT_KEY_ADD_LEN
-}
-
-/*
- * A-MPDU 聚合：向固件登记 / 注销 BA 会话（`MM_BA_ADD_REQ` 0x28 / `MM_BA_DEL_REQ` 0x2A）。
- * 参数布局【证据，re/REPORT_TX_SESSION.md §1】：
- *   0x28：8 字节 {u8 type; u8 sta_idx; u8 tid; u8 pad; u16 A; u16 B}，等 CFM 0x29
- *   0x2A：3 字节 {u8 type; u8 sta_idx; u8 tid}，等 CFM 0x2B
- * 用户态实测（2026-09-27）：type=0、sta_idx=会话值、tid=0、A=64、B=0 时
- * `MM_BA_ADD_CFM` 返回 status=0（不断言）；同参数发 0x2A 返回 5，语义仍待确认 ——
- * 这里只发不解释。
- */
-static int zt_ba_add(struct zt_dev *z, u8 tid, u16 bufsz, u16 ssn)
-{
-	u8 params[8];
-	u8 resp[4];
-	u16 rlen = 0;
-	int plen;
-
-	if (!z->sta_valid)
-		return -EINVAL;
-	/*
-	 * mac80211 在 TX_START 时给的 buf_size 可能是 0（那是"对端窗口"语义），
-	 * 而用户态实测被固件接受的是 A=64 ⇒ 这里做下限保护。
-	 * 2026-09-27 定案：A=0 就是"开聚合后关联约 84 ms 设备 USB 掉线"的真因
-	 * （固件断言，docs/04 D15），不是聚合实现或 TX 路径的问题；两个值都打进 dmesg，
-	 * 便于和"设备是否立刻掉线"对拍。
-	 */
-	if (bufsz < 64)
-		bufsz = 64;
-	/* r38：两种载荷布局（见 ba_add_fmt 注释）；唯一变量，默认 0 = 行为不变。 */
-	if (ba_add_fmt == 1) {
-		params[0] = z->sta_idx;
-		params[1] = tid;
-		params[2] = 0;
-		put_unaligned_le16(bufsz, params + 3);	/* A */
-		put_unaligned_le16(ssn, params + 5);	/* B */
-		plen = 7;
-	} else {
-		/* type：BA_AGMT_TX/RX 的取值未定；0 实测被接受 */
-		params[0] = 0;
-		params[1] = z->sta_idx;
-		params[2] = tid;
-		params[3] = 0;
-		put_unaligned_le16(bufsz, params + 4);	/* A：候选 bufsz */
-		put_unaligned_le16(ssn, params + 6);	/* B：候选 ssn */
-		plen = 8;
-	}
-	dev_info(&z->intf->dev, "BA_ADD: fmt=%d len=%d sta=%u tid=%u A=%u B=%u\n",
-		 ba_add_fmt, plen, z->sta_idx, tid, bufsz, ssn);
-
-	if (zt_cmd_fifo_resp(z, 0x0028, params, plen, 0x0029, 1000, resp, &rlen)) {
-		z->ba_add_fail++;
-		dev_warn(&z->intf->dev, "BA_ADD: no CFM (tid=%u)\n", tid);
-		return -EIO;
-	}
-	if (rlen >= 1 && resp[0] != 0) {
-		z->ba_add_fail++;
-		dev_warn(&z->intf->dev, "BA_ADD_CFM: status=%u (tid=%u)\n", resp[0], tid);
-		return -EIO;
-	}
-	/*
-	 * 【r37 修复】阀门计数必须每个 BA 会话清零：`tx_agg_attempts` 原先
-	 * 只增不减，跑过一次打包后再设有限 `agg_max_xfers` 会静默禁用打包
-	 * （`agg_block=0` 也无效、无日志）。语义 = 每个 BA 会话最多尝试 N 次。
-	 */
-	z->tx_agg_attempts = 0;
-	z->agg_stop = false;		/* r40：新 BA 会话 = 重新允许打包 */
-	z->agg_pred_until = 0;		/* r43：新 BA 会话 = 清掉预测器冷却 */
-	z->ba_valid = true;
-	z->ba_tid = tid;
-	z->ba_add_ok++;
-	dev_info(&z->intf->dev,
-		 "BA_ADD_CFM: status=0 sta_idx=%u tid=%u (bufsz=%u ssn=%u)\n",
-		 z->sta_idx, tid, bufsz, ssn);
-	return 0;
-}
-
-static void zt_ba_del(struct zt_dev *z, u8 tid)
-{
-	u8 params[3];
-	u8 resp[4];
-	u16 rlen = 0;
-
-	if (!z->ba_valid)
-		return;
-	params[0] = 0;
-	params[1] = z->sta_idx;
-	params[2] = tid;
-	if (zt_cmd_fifo_resp(z, 0x002a, params, sizeof(params), 0x002b, 1000, resp, &rlen))
-		dev_warn(&z->intf->dev, "BA_DEL: no CFM (tid=%u)\n", tid);
-	else
-		dev_info(&z->intf->dev, "BA_DEL_CFM: status=%u (tid=%u)\n",
-			 rlen >= 1 ? resp[0] : 0xff, tid);
-	z->ba_valid = false;
-}
-/* `zt_mac_ampdu_action()` 定义在 `zt_from_hw()` 之后（ops 结构体前）。 */
 
 static int zt_run_init(struct zt_dev *z)
 {
@@ -1893,11 +735,9 @@ static int zt_run_init(struct zt_dev *z)
 		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x5e, 0x00, 0x02, 0x01, 0x02 },
 		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x2f, 0x00, 0x02, 0x01, 0x01 },
 	};
-	u8 addif[8] = { 0 };
-	u8 chan[12];
 	u8 resp[64];
 	u16 rlen = 0;
-	u8 one = 1, zero = 0, slottime = 0x14;
+	u8 one = 1, zero = 0;
 	int i, ret;
 
 	dev_info(&z->intf->dev, "=== IPC init sequence ===\n");
@@ -1948,37 +788,6 @@ static int zt_run_init(struct zt_dev *z)
 	msleep(50);
 
 	zt_cmd(z, 0x0022, &one, 1, 0x0023, 3000, NULL, NULL);
-	if (!init_vif)
-		goto done;	/* vendor: ADD_IF only from add_interface (re-tbtt-enable.md 1a) */
-	/* MM_ADD_IF_REQ 参数 = { u8 type; u8 mac[6]; u8 p2p; }，共 8 字节
-	 * （抓包实测：type=0/STA + 本机 MAC + p2p=0）。
-	 * 早期版本只发 7 字节且 MAC 错位，固件因此拒绝建 vif（TX 静默失效）。 */
-	addif[0] = 0x00;			/* type: 0 = STA */
-	memcpy(addif + 1, z->mac, 6);
-	addif[7] = 0x00;			/* p2p */
-	rlen = 0;
-	if (zt_cmd(z, 0x0006, addif, sizeof(addif), 0x0007, 3000, resp, &rlen) ||
-	    rlen < 2) {
-		dev_warn(&z->intf->dev, "MM_ADD_IF 无 CFM\n");
-	} else {
-		/* ztop add_if CFM = { u8 inst_nbr; u8 status; } — the vendor
-		 * FUN_14001ed2c swaps them into rwnx's { status, inst_nbr } */
-		dev_info(&z->intf->dev, "MM_ADD_IF_CFM: status=%u inst_nbr=%u\n",
-			 resp[1], resp[0]);
-		if (resp[1] == 0) {
-			z->fw_vif_type = 0;
-			z->fw_vif_inst = resp[0];
-			z->fw_vif_valid = true;
-		}
-	}
-	zt_cmd(z, 0x0020, &slottime, 1, 0x0021, 3000, NULL, NULL);
-
-	memset(chan, 0, sizeof(chan));
-	put_unaligned_le16(2412, chan + 2);
-	put_unaligned_le16(2412, chan + 4);
-	put_unaligned_le16(0x14, chan + 10);
-	zt_cmd(z, 0x0010, chan, sizeof(chan), 0x0011, 3000, NULL, NULL);
-done:
 	dev_info(&z->intf->dev, "=== init done, firmware running ===\n");
 	return 0;
 }
@@ -2178,7 +987,7 @@ static long zt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	buf = memdup_user((void __user *)(unsigned long)req.data, req.len);
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
-	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, (u8)tx_ep),
+	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
 			   buf, (int)req.len, &sent, 1000);
 	kfree(buf);
 	if (ret) {
@@ -2208,7 +1017,7 @@ static ssize_t zt_dbg_tx_write(struct file *f, const char __user *ubuf,
 	buf = memdup_user(ubuf, count);
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
-	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, (u8)tx_ep),
+	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
 			   buf, (int)count, &sent, 1000);
 	kfree(buf);
 	if (ret) {
@@ -2406,13 +1215,6 @@ static void zt_dbg_init(struct zt_dev *z)
 	debugfs_create_u32("ntf_bytes", 0400, zt_dbg_root, (u32 *)&z->ntf_bytes);
 }
 
-/*
- * 前置声明：zt_tx_report_status() 在上传脚本区、zt_mac_wake_tx_queue() 在文件下半部分，
- * 而 TX 路径（本段）要用到它们。
- */
-static void zt_tx_report_status(struct zt_dev *z, struct ieee80211_hw *hw,
-				struct sk_buff *skb, bool legacy);
-static void zt_mac_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
 
 /*
  * 把一条 802.11 帧拼进 TX 传输缓冲：`WLAN` 头 + 28 字节描述符 + 802.11 帧。
@@ -2447,7 +1249,6 @@ struct zt_txmeta {
 #define ZT_TXF_NOACK	BIT(3)
 #define ZT_TXF_NOCCK	BIT(6)
 
-static bool vendor_ctl;		/* defined with its module_param further down */
 /*
  * From the firmware itself (descrambled zt9612_fw.bin, re-firmware.md, re-fw-*.md):
  *  - it has no TBTT indication: it beacons on its own TBTT interrupt from a
@@ -2466,32 +1267,12 @@ MODULE_PARM_DESC(fw_bcn, "1 = firmware transmits beacons from the template (defa
 static int ack_rep = 1;
 module_param(ack_rep, int, 0644);
 MODULE_PARM_DESC(ack_rep, "request firmware ACK reports (0x0211) for non-aggregated mgmt/null frames (default 1)");
-static int scan_end = 1;
-module_param(scan_end, int, 0644);
-MODULE_PARM_DESC(scan_end, "send SCAN_STATE 0x0104{0} after a scan / the pre-TX sequence, as the vendor's sw_scan_complete does (default 1); fw beacons stop while it is 1");
 static int survey = 1;
 module_param(survey, int, 0644);
 MODULE_PARM_DESC(survey, "channel survey from the fw 0x020c reports (iw survey dump, hostapd ACS); also returns to the operating channel before SCAN_STATE 0 so the last scanned channel is reported");
-static int rx_urbs = 16;
-module_param(rx_urbs, int, 0444);
-MODULE_PARM_DESC(rx_urbs, "bulk-IN reads kept in flight (vendor pool 0x180; default 16, max 64)");
-static int v_async = 1;
-module_param(v_async, int, 0444);
-MODULE_PARM_DESC(v_async, "vendor TX engine: async bulk transfers, up to 8 MPDUs packed per transfer (FUN_140030a04); 0 = one synchronous transfer per frame");
-static int rx_prot_log;
-module_param(rx_prot_log, int, 0644);
-static int ipc_log;
-module_param(ipc_log, int, 0644);
-MODULE_PARM_DESC(ipc_log, "debug: log the next N device->host IPC messages");
-static int ap_p2p;
-module_param(ap_p2p, int, 0644);
-MODULE_PARM_DESC(ap_p2p, "debug: create AP VIFs with the p2p flag (Windows soft AP is a P2P GO)");
-static int bcn_qn = 4;
-module_param(bcn_qn, int, 0644);
-MODULE_PARM_DESC(bcn_qn, "debug: descriptor queue nibble for beacons (vendor 4)");
-static int vctl_log;
-module_param(vctl_log, int, 0644);
-MODULE_PARM_DESC(vctl_log, "log every vendor control message sent (debug)");
+static int hw_gcmp = 1;
+module_param(hw_gcmp, int, 0644);
+MODULE_PARM_DESC(hw_gcmp, "hand GCMP-128/256 and CCMP-256 keys to the firmware (codes 6/7/8; default 1)");
 
 /* FUN_140008cf0: frame class from the LLC/SNAP payload of a data frame */
 static u8 zt_v_class(const u8 *f, u16 flen, bool sw_iv_present)
@@ -2585,7 +1366,7 @@ static void zt_v_fill_desc(u8 *d, const struct zt_txmeta *m, const u8 *f, u16 fl
 	d[8] = m->vif;
 	d[9] = m->sta;
 	if ((fc & 0xfc) == 0x80)
-		q = (m->qn >> 4) ? (m->qn >> 4) : bcn_qn;	/* beacon: 4 (vendor) */
+		q = (m->qn >> 4) ? (m->qn >> 4) : 4;	/* beacon: 4 (vendor) */
 	else if ((fc & 0x0c) == 0)
 		q = 5;					/* other mgmt */
 	d[10] = q | ((m->fl & ZT_TXF_HWKEY) ? 0x10 : 0) | (vip ? 0x20 : 0) |
@@ -2623,175 +1404,43 @@ static int zt_tx_build(struct zt_dev *z, u8 *buf, size_t buf_size, size_t at,
 	if (!buf || flen < 10)
 		return -EINVAL;
 
-	if (tx_variant == 2) {
-		/* 变体 2：不带描述符，只发 WLAN 头 + 帧 */
-		if (total + 8 + flen > buf_size)
-			return -ENOSPC;
-		memcpy(buf + total, "WLAN", 4);
-		put_unaligned_le16(flen, buf + total + 4);
-		put_unaligned_le16(TX_TYPE_DATA, buf + total + 6);
-		memcpy(buf + total + 8, frame, flen);
-		total += 8 + flen;
-	} else {
-		/*
-		 * 描述符按 802.11 帧类型选模板（2026-09-27 定案，见 re/EXPERIMENT_TX_RATE.md）：
-		 *
-		 * 这里的常量此前全部抄自厂商的**管理帧**（扫描 probe request），却被用于**所有**帧，
-		 * 包括数据帧。厂商上传时的 USB 抓包（re/captures/vendor_upload.pcap，96107 条数据帧）
-		 * 显示厂商对数据帧用的是**另一套常量**。实测差异巨大：
-		 *   同一段链路、同一帧长（1436 字节传输）：
-		 *     管理帧模板 →  6.32 Mbit/s
-		 *     数据帧模板 → 161.68 Mbit/s     （25.6 倍，与"厂商上传 95.3 vs 我们 3.65"吻合）
-		 * 机制推测：固件按描述符把帧归类，管理帧走的是逐帧确认的慢速路径。
-		 */
+	{
 		bool is_data = (frame[0] & 0x0c) == 0x08;	/* 802.11 type == data */
-		/*
-		 * 只对**已加密**的数据帧用厂商的数据模板。
-		 *
-		 * 依据：厂商抓包里 96107 条数据帧**全部**带 Protected 位（FC[1] & 0x40），
-		 * 而我们抓不到它发 EAPOL 的样子。实测教训：一开始对所有数据帧都用数据模板，
-		 * 结果四次握手（EAPOL 是**未加密**的数据帧）失败、关联不上。
-		 * 因此：加密数据帧走数据模板，其余（管理帧、EAPOL、未加密数据）沿用原管理模板。
-		 */
 		bool protected = (flen >= 2) && (frame[1] & 0x40);
-		/*
-		 * 广播/组播帧仍走管理模板：厂商抓包里 96107 条数据帧**全是单播**
-		 * （addr1 恒为 AP 的 BSSID），我们没有它发广播帧的样本；而实测发现
-		 * 加密广播（DHCP DISCOVER 就是）用数据模板会拿不到地址。
-		 * addr1 在 frame[4]，其最低位是组播位。
-		 */
 		bool mcast = (flen >= 5) && (frame[4] & 0x01);
 
 		if (total + 8 + TX_DESC_LEN + flen > buf_size)
 			return -ENOSPC;
 		d = buf + total + 8;
 		memset(d, 0, TX_DESC_LEN);
-		/*
-		 * +0x00 = 0xffffffff（与厂商逐字节一致），+0x04 = 本帧长度。
-		 */
-		if (tx_staid4b && z->sta_valid && is_data && protected && !mcast)
-			/* r22：字节 [00 staid 05 00]（LE u32 = 0x0005_0000 | staid<<8），
-			 * 复刻厂商关联期形态头部（_r21_decode.txt L1008）。 */
-			put_unaligned_le32((u32)0x00050000 | ((u32)z->sta_idx << 8), d + 0);
-		else
-			put_unaligned_le32(tx_variant == 1 ? 0 : 0xffffffff, d + 0);
-		/*
-		 * +0x04 = 本帧长度。**必须写**（2026-09-30 更正）：
-		 *   - 厂商 probe request（re/ 里的 vendor_probe_139）在此处是 0x006f = 111 = 帧长；
-		 *   - 厂商**数据帧**（vendor_upload.pcap，4808 字节三单元那条）此处是 0x0000，
-		 *     但那是因为它用了另一套数据模板，该 2 字节在其模板里另有含义；
-		 *   - 实测（2026-09-30）：去掉这次写入后**管理帧认证直接超时**（关联不上）⇒ 写回。
-		 * 单帧/多帧都一样写，聚合时每个单元各自携带自己的长度。
-		 */
+		put_unaligned_le32(0xffffffff, d + 0);
 		put_unaligned_le16(flen, d + 4);
-		/* 先按厂商管理帧模板（我们一直以来的行为） */
 		put_unaligned_le16(0x0700, d + 6);
-		/*
-		 * +0x08 = vif_idx、+0x09 = staid（re/REPORT_TX_SESSION.md §4：
-		 * 厂商 TX 路径把固件分配的 sta_idx 写在这里，无站点时是 0xff）。
-		 * 只有**有会话的加密单播数据帧**填 sta_idx，其余保持"无站点"，
-		 * 避免把第四条实验通道（广播/DHCP、EAPOL）带进未验证的路径。
-		 */
-		/*
-		 * +0x08 = vif_idx、+0x09 = staid（re/REPORT_TX_SESSION.md §4 厂商
-		 * pcap 字节序铁证：数据帧 `00 00`、管理帧 `00 ff` = (vif, staid)。
-		 * 【r20 修复】此前写 le16(sta_idx) 把 staid 落在了 +0x08 低字节——
-		 * slot 0 时 (0,0) 恰好等价而从未暴露；重连后固件分配 sta_idx>=1，
-		 * 描述符变成 (vif=N, staid=0)，与厂商布局不符。正确写法：
-		 * 低字节 vif=0、高字节 staid，即 le16(sta_idx << 8)。
-		 */
-		if (tx_staidx && z->sta_valid && is_data && protected && !mcast)
+		if (z->sta_valid && is_data && protected && !mcast)
 			put_unaligned_le16((u16)(z->sta_idx << 8), d + 8);
 		else
 			put_unaligned_le16(0xff00, d + 8);
-		/*
-		 * +0x0E = 帧自身的 802.11 序列号（12 位裸序号，不含分片位）。
-		 *
-		 * 两个雷都已排掉（2026-09-30）：
-		 * ① 不能写 seq<<4：厂商证据（vendor_upload.pcap）里描述符 +0x0E
-		 *   = 0x0296，而同一帧 MAC 头 sequence control = 0x2960 —— 描述符
-		 *   装的是**裸序号**（seq_ctrl >> 4），不是 seq_ctrl 本身；
-		 *   管理帧抓包（78 个 probe）同样 = 0..77 裸计数。
-		 * ② 不能改写 MAC 头的序号：mac80211 交来的帧已被软件 CCMP 加密，
-		 *   AAD 包含序号位 —— 此前 max(fseq, z->tx_seq) 一旦让驱动计数器
-		 *   跑在帧序号前面（它连管理帧也数）就会改写帧头，
-		 *   AP 侧 MIC 校验失败、静默丢帧。
-		 * 驱动自行构造的帧（probe 重放）走 zt_tx_raw，不经过这里，
-		 * 无需驱动侧兜底序号。
-		 */
 		{
 			u16 fseq = (flen >= 24) ?
 				(u16)(((frame[22] | (frame[23] << 8)) >> 4) & 0xfff) : 0;
 
 			put_unaligned_le16(fseq, d + 14);
 		}
-		put_unaligned_le16(vendor_tmpl ? 0x0000 : 0x003f, d + 26);
-		if (vendor_tmpl && is_data && protected && !mcast) {
-			/*
-			 * 厂商**数据帧**模板（2026-09-30 逐字节提取：样本 1888/3200/4152/4808
-			 * 四种传输、共 10 个单元，除 +0x04 与本序号外**全部恒定**）：
-			 *   +0x02 ffff | +0x04 flen | +0x06 0000 | +0x08 0000 | +0x0a 1312
-			 *   +0x0c 0040 | +0x0e seq  | +0x10 0000 | +0x12 0000 | +0x14 0200
-			 *   +0x16 0000 | +0x18 0000 | +0x1a 7540
-			 * 其中 +0x04 = **MPDU 长**（1550 = hlen - 28，我们写的 flen 正是这个值）。
-			 * 只用于**已加密单播数据帧**：管理帧/EAPOL/广播继续走管理模板
-			 * （厂商抓包里没有这些帧的数据模板样本，实测数据模板会让 DHCP 拿不到地址）。
-			 */
-			put_unaligned_le16(0xffff, d + 2);
-			put_unaligned_le16(0x0000, d + 6);
-			put_unaligned_le16(0x0000, d + 8);
-			put_unaligned_le16(0x1312, d + 10);
-			put_unaligned_le16(0x0040, d + 12);
-			put_unaligned_le16(0x0000, d + 16);
-			put_unaligned_le16(0x0000, d + 18);
-			put_unaligned_le16(0x0200, d + 20);
-			put_unaligned_le16(0x0000, d + 22);
-			put_unaligned_le16(0x0000, d + 24);
-			put_unaligned_le16(0x7540, d + 26);
-		}
-		/*
-		 * 实验：加密单播数据帧按位采用厂商**数据帧**的字段值（见 tx_desc_mask 注释）。
-		 * 广播/组播仍用管理模板：厂商抓包里 96107 条数据帧全是单播，且实测加密广播
-		 * （DHCP DISCOVER）用数据模板会拿不到地址。EAPOL 等未加密数据帧同理不动。
-		 */
-		if (tx_desc_mask && is_data && protected && !mcast) {
-			if (tx_desc_mask & 0x01)
-				put_unaligned_le16(0x0000, d + 6);
-			if (tx_desc_mask & 0x02)
-				put_unaligned_le16(0x0000, d + 8);
-			if (tx_desc_mask & 0x04)
-				put_unaligned_le16(0x1312, d + 10);
-			if (tx_desc_mask & 0x08)
-				put_unaligned_le16(0x0040, d + 12);
-			if (tx_desc_mask & 0x10)
-				put_unaligned_le16(0x0200, d + 20);
-			if (tx_desc_mask & 0x20)
-				put_unaligned_le16(0x7540, d + 26);
-		}
-		if (vendor_ctl && z->tx_meta)
+		put_unaligned_le16(0x003f, d + 26);
+		if (z->tx_meta)
 			zt_v_fill_desc(d, z->tx_meta, frame, flen);
 		memcpy(d + TX_DESC_LEN, frame, flen);
 
 		memcpy(buf + total, "WLAN", 4);
 		/* vendor hlen = desc + MPDU incl. ICV; only the MPDU bytes are sent */
 		put_unaligned_le16(TX_DESC_LEN + flen +
-				   ((vendor_ctl && z->tx_meta) ? ((const struct zt_txmeta *)z->tx_meta)->icv : 0),
+				   (z->tx_meta ? ((const struct zt_txmeta *)z->tx_meta)->icv : 0),
 				   buf + total + 4);
 		put_unaligned_le16(TX_TYPE_DATA, buf + total + 6);
 		total += 8 + TX_DESC_LEN + flen;
 	}
-	/*
-	 * 单元之间的推进量（stride）—— **与厂商逐字节一致**（2026-09-30 定案）：
-	 *   厂商不是紧凑拼接，而是给**每个非末尾单元固定 1608 字节槽位**
-	 *   （下一个 `WLAN` 恒在 +1608），只有末尾单元才用 align8(8+hlen)。
-	 *   传输长度公式：`(n-1) × 1608 + align8(8 + hlen_last)`。
-	 *   证据：vendor_upload.pcap 里 1578/3200/4808 三种长度 × 全部单元 10/10 一致
-	 *   （4808 = 2×1608 + 1592），见 re/REPORT_AMPDU_PUSH.md §5。
-	 *   1608 = 8(WLAN头) + 28(描述符) + **1572** + 补齐 ⇒ 非末尾单元的 MPDU 上限 1572。
-	 * `last` 为真（单帧或聚合的最后一帧）时只补到 8 的倍数。
-	 */
 	{
-		size_t gran = (tx_variant == 3) ? 512 : 8;
+		size_t gran = 8;
 
 		if (!last && stride) {
 			if ((size_t)at + stride > buf_size)
@@ -2826,488 +1475,13 @@ static int zt_tx_frame(struct zt_dev *z, const u8 *frame, u16 flen)
 	if (total < 0)
 		return total;
 
-	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, (u8)tx_ep),
+	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
 			   buf, total, &sent, 1000);
 	if (ret) {
 		dev_warn(&z->intf->dev, "tx: bulk OUT 失败 (%d)\n", ret);
 		return ret;
 	}
 	z->tx_frames++;
-	return 0;
-}
-
-/* 发送一条已经带好 WLAN 头的原始帧（用于逐字节重放厂商 probe） */
-static int zt_tx_raw(struct zt_dev *z, const u8 *wlan_frame, u16 total)
-{
-	int ret, sent = 0;
-
-	if (!READ_ONCE(z->alive) || !z->ep_tx)
-		return -ENODEV;
-	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, z->ep_tx),
-			   (u8 *)wlan_frame, total, &sent, 1000);
-	if (ret) {
-		dev_warn(&z->intf->dev, "tx(raw): bulk OUT 失败 (%d)\n", ret);
-		return ret;
-	}
-	z->tx_frames++;
-	return 0;
-}
-
-/*
- * 聚合发送（ampdu_en=1）：把 n 个已加密单播数据 MPDU 拼进**同一次** bulk 传输。
- *
- * 依据（2026-09-30，厂商上传抓包 re/captures/vendor_upload.pcap，EP5 共 96107 条传输）：
- *   传输长度只有 1608 / 3200 / 4808 三种众数，且 4808 = 3 × 1608；
- *   每个单元是 `"WLAN" + u16 hlen + u16 type + 28B 描述符 + MPDU`，hlen = 28 + MPDU 长，
- *   单元之间**没有** 802.11 MPDU delimiter、也没有额外的长度表。
- *   ⇒ 固件期望"一次传输 = 一串自描述单元"，**A-MPDU 由主机自己组**。
- * 我们此前每个 MPDU 单独一次 bulk（1578 → 1578 → …），固件永远收不到聚合，
- * 压流量时链路崩掉（丢包 70%、USB 掉线）。
- *
- * 只聚合**已加密的单播数据帧**：EAPOL（未加密数据帧）、管理帧、广播一律走单帧路径，
- * 与 zt_tx_build 的"帧身份"判断保持同一套，避免把四次握手/会话维护帧带进聚合。
- *
- * 返回 0 表示 skb 的所有权已转移（已上报 TX status 或已释放）。
- */
-static int zt_tx_agg_send(struct zt_dev *z, struct sk_buff **skb, int n, bool *again)
-{
-	struct sk_buff *done[ZT_AGG_SUBFRAMES];
-	size_t off[ZT_AGG_SUBFRAMES];
-	int i, j, k = 0, sub = 0, ret, sent = 0, total = 0, stop = n;
-	u8 *buf = z->tx;			/* 聚合缓冲：与 z->txd 分开，互不干扰 */
-	bool dropping = false;
-	int agg_idx[ZT_AGG_SUBFRAMES];	/* 参与聚合的帧在 skb[] 里的下标 */
-	int first_agg = -1;		/* 第一个参与聚合的帧下标（退化重发起点） */
-
-	*again = false;
-	if (!READ_ONCE(z->alive) || !z->ep_tx || !buf)
-		dropping = true;
-
-	/* 第一遍：紧凑排列各单元，记下每个单元的起始偏移 */
-	for (i = 0; i < n && !dropping; i++) {
-		u8 *f = skb[i]->data;
-		u16 flen = skb[i]->len;
-		bool is_data = (flen >= 2) && ((f[0] & 0x0c) == 0x08);
-		bool prot = (flen >= 2) && (f[1] & 0x40);
-		bool mcast = (flen >= 5) && (f[4] & 0x01);
-		/*
-		 * 聚合资格（2026-09-30 收紧）：
-		 *   ① 加密单播数据帧（Protected 位 且 非组播）；
-		 *   ② 长度 ≤ 1572（= 1608 槽位 - 8 WLAN 头 - 28 描述符）；
-		 *   ③ 会话门（2026-10-01 新增）：固件站点会话 + BA 会话都在。
-		 * 只有同时满足的帧才参与聚合，其余走单帧路径（已验证稳定）。
-		 *
-		 * ③ 的取证链（re/AMPDU_PUSH_STATUS.md 第 12 轮）：STA_ADD_CFM
-		 * status=1 ⇒ sta_valid=false ⇒ 9 次 TX_START 全在 zt_ba_add 入口被挡
-		 * ⇒ 无固件会话却仍打 2 单元传输 ⇒ 固件 macif.c:1019 断言 ⇒ EP5 -71
-		 * ⇒ CDROM 重枚举。会话不在时打包"格式再正确"也是死路 ——
-		 * aggdump 里单元描述符与厂商模板逐字节一致，死的照样死。
-		 */
-		bool eligible = z->sta_valid && z->ba_valid &&
-				is_data && prot && !mcast && (flen <= 1572) &&
-				(agg_min_len <= 0 || (int)flen >= agg_min_len);
-		int unit;
-
-		if (tx_dump > 0) {
-			tx_dump--;
-			dev_info(&z->intf->dev,
-				 "txdump: len=%u fc=0x%04x data=%u prot=%u mcast=%u eligible=%u fseq=0x%04x\n",
-				 flen, (u16)(f[0] | (f[1] << 8)), is_data, prot, mcast, eligible,
-				 (u16)((f[22] | (f[23] << 8)) & 0xffff));
-		}
-
-		if (!eligible) {
-			/*
-			 * 不该进聚合路径：先把已攒的冲出去；stop 记住断点，
-			 * 本帧及之后由函数尾部的单帧循环处理。
-			 * （此前这里直接 break 返回：断点后的帧既没发出也没释放，
-			 * 静默丢失 + skb 泄漏 —— ARP 广播在流量中间消失就是这条路径。）
-			 */
-			if (total > 0) {
-				stop = i;
-				*again = true;
-				break;
-			}
-			if (zt_v_tx_skb(z, skb[i])) {
-				z->tx_dropped++;
-				zt_v_free(z, z->hw, skb[i]);
-				continue;
-			}
-			z->tx_path_frames++;
-			done[k++] = skb[i];
-			continue;
-		}
-
-		/*
-		 * 传输总长上限（ZT_AGG_XFER_CAP = 8192 = 厂商 tx_agg_max_len，
-		 * 逆向依据见宏定义处注释）：再攒一个单元就会超限 ⇒ 先断批。
-		 * 当前帧随尾部单帧循环发出，again=true 让调用方继续 dequeue 攒下一批。
-		 */
-		if (total > 0 &&
-		    total + 8 + TX_DESC_LEN + (size_t)flen > ZT_AGG_XFER_CAP) {
-			stop = i;
-			*again = true;
-			break;
-		}
-
-		z->tx_meta = (vendor_ctl && ZT_TXM_OK(skb[i])) ? ZT_TXM(skb[i]) : NULL;
-		unit = zt_tx_build(z, buf, z->tx_buf_size, total, f, flen, 0, true);
-		z->tx_meta = NULL;
-		if (unit < 0) {
-			if (total > 0) {
-				stop = i;	/* 缓冲满：先发这一批，当前帧随尾部单帧循环发出 */
-				*again = true;
-				break;
-			}
-			z->tx_dropped++;
-			zt_v_free(z, z->hw, skb[i]);
-			continue;
-		}
-		off[sub] = total;
-		total = unit;
-		/*
-		 * 2026-10-01 修复：这些帧此刻**还没上线**（聚合缓冲可能最终
-		 * 被退化丢弃，或 break 后重排），不能先记进 done[]。
-		 * 旧代码在此处 done[k++]，配合下方两处缺陷（补齐循环覆盖 k、
-		 * 退化分支重发）导致 skb 泄漏 / 重复 report。
-		 * 统一改为：bulk 成功后按 agg_idx 登记。
-		 */
-		agg_idx[sub] = i;
-		if (first_agg < 0)
-			first_agg = i;
-		sub++;
-	}
-
-	if (dropping) {
-		for (i = 0; i < n; i++) {
-			z->tx_dropped++;
-			zt_v_free(z, z->hw, skb[i]);
-		}
-		return -ENODEV;
-	}
-
-	/*
-	 * 计数在**尝试之前**自增：`agg_max_xfers` 限的是"尝试打包多少次"，
-	 * 而不是"成功多少次" —— 崩掉的那次传输永远不会走到成功路径的计数
-	 * （实测踩坑：用成功计数当上限时，`agg_max_xfers=1` 完全拦不住它）。
-	 */
-	if (z->tx_agg_attempts < 0xffff)
-		z->tx_agg_attempts++;
-	if (sub > 1)
-		z->tx_agg_multi++;
-
-	/*
-	 * 第二遍：把**非末尾单元**补齐到固定槽位 ZT_AGG_STRIDE
-	 * （厂商实测：下一个 `WLAN` 恒在 +1608；末尾单元只补到 8 字节对齐）。
-	 * 用 memmove 逐个后移，避免第一遍就要预留槽位。
-	 */
-	for (i = 0; i + 1 < sub; i++) {
-		size_t want = off[i] + agg_stride;
-		size_t have = off[i + 1];
-		size_t tail = (size_t)total - have;
-
-		if (want < have)
-			continue;			/* 单元比槽位还大：保持紧凑 */
-		if (want + tail > z->tx_buf_size) {
-			dev_warn_ratelimited(&z->intf->dev,
-					     "tx(agg): 槽位补齐超出缓冲，按紧凑格式发送\n");
-			break;
-		}
-		if (want > have) {
-			memmove(buf + want, buf + have, tail);
-			memset(buf + have, 0, want - have);
-			total = (int)(want + tail);
-			/* 2026-10-01 修复：此处严禁用 k —— k 是 done[] 的写入游标，
-			 * 旧代码在这覆盖 k 导致混合批次（前置单帧 + 聚合）漏报 skb。 */
-			for (j = i + 1; j < sub; j++)
-				off[j] += want - have;
-		}
-	}
-
-	/*
-	 * **关键修正（2026-09-30）**：传输长度不能是端点包长(512)的整数倍。
-	 * 批量端点上"刚好整数个最大包"时，设备无法判定传输结束、会一直等后续数据
-	 * ⇒ 固件卡住、USB 掉线（本设备 bulk-IN 是 512，EP5-OUT 同）。
-	 * 实证：我们的首次聚合传输 = **1792 = 3.5 × 512** 后立刻掉线；
-	 * 而厂商全部传输长度（1578/1888/3200/4152/4808）**没有一个是 512 的倍数**。
-	 * 处理：补到下一个 8 字节边界后，若仍是 512 的倍数，再多补 8 字节。
-	 */
-	if (total > 0 && (total & 511) == 0) {
-		if ((size_t)total + 8 > z->tx_buf_size) {
-			/*
-			 * 缓冲塞不下这 8 字节：**不能直接返回**（那样这一批 skb 既没发出也没释放，
-			 * 会泄漏），退化为"按原长发出"并告警。
-			 */
-			dev_warn_ratelimited(&z->intf->dev,
-					     "tx(agg): 传输长度 %d 是 512 的倍数但缓冲已满，按原长发送\n",
-					     total);
-		} else {
-			dev_info(&z->intf->dev,
-				 "tx(agg): 传输长度 %d 是 512 的倍数，补 8 字节避免设备等待后续数据\n",
-				 total);
-			memset(buf + total, 0, 8);
-			total += 8;
-		}
-	}
-
-	if (total > 0 && sub < 2) {
-		/*
-		 * 只攒到 1 个单元：不发聚合缓冲（单单元传输与"BA 在但不打包"
-		 * 没有区别，多单元形态未定案前不冒险），从第一个聚合帧起
-		 * 全部改走尾部单帧循环。
-		 *
-		 * 2026-10-01 修复：旧代码 stop=0 / k=0 会把第一遍里**已经
-		 * 单帧发出**的帧（批次开头的 ARP 广播 / EAPOL 等不合格帧）在
-		 * 尾部循环里**再发一遍** —— 线上出现重复帧（EAPOL/ARP 重复对
-		 * AP 侧状态机是真实输入差异）。first_agg 之前的帧已上线且在
-		 * done[] 里，不能重发；first_agg 起的帧只构建过、必须重发。
-		 */
-		total = 0;
-		sub = 0;
-		stop = (first_agg >= 0) ? first_agg : 0;
-	}
-
-	if (total > 0) {
-		if (agg_dump > 0) {
-			char line[3 * 64 + 4];
-			int p = 0, b, u;
-			u16 fc0 = buf[8 + TX_DESC_LEN] | (buf[9 + TX_DESC_LEN] << 8);
-			u16 sc = buf[30 + TX_DESC_LEN] | (buf[31 + TX_DESC_LEN] << 8);
-
-			agg_dump--;
-			for (b = 0; b < 56 && b < total; b++)
-				p += scnprintf(line + p, sizeof(line) - p, "%02x ", buf[b]);
-			dev_info(&z->intf->dev,
-				 "aggdump: units=%d total=%d fc=0x%04x (type=%u sub=%u tods=%u prot=%u qos=%u) sc=0x%04x | %s\n",
-				 sub, total, fc0, (fc0 >> 2) & 3, (fc0 >> 4) & 1,
-				 (fc0 >> 8) & 1, (fc0 >> 14) & 1, (fc0 >> 15) & 1, sc, line);
-			/* 逐单元打印**描述符 28 字节**与帧自身的 sequence control（对齐用） */
-			for (u = 0; u < sub && u < 4; u++) {
-				size_t o = off[u];
-				u16 fsc = (u16)(buf[o + 8 + TX_DESC_LEN + 22] |
-						(buf[o + 8 + TX_DESC_LEN + 23] << 8));
-
-				p = 0;
-				for (b = 0; b < TX_DESC_LEN; b++)
-					p += scnprintf(line + p, sizeof(line) - p, "%02x",
-						       buf[o + 8 + b]);
-				dev_info(&z->intf->dev,
-					 "aggdump: unit%d off=%zu desc=%s fseq=0x%04x\n",
-					 u, o, line, fsc);
-			}
-		}
-		/*
-		 * 可选节流：两次聚合传输之间至少间隔 agg_gap_us 微秒。
-		 * 用于验证"用同步 usb_bulk_msg 猛灌会把固件打崩"这个假设
-		 *（实测崩溃前 5 次传输挤在 6 ms 内；厂商驱动是 URB 队列 + 完成回调）。
-		 */
-		if (agg_gap_us > 0) {
-			unsigned long gap = usecs_to_jiffies(agg_gap_us);
-
-			if (gap == 0)
-				gap = 1;
-			/* 只在本批确实发过聚合传输后计时 */
-			if (z->tx_agg_xfers) {
-				while (time_before(jiffies, z->tx_agg_last + gap))
-					usleep_range(agg_gap_us / 2, agg_gap_us);
-			}
-			z->tx_agg_last = jiffies;
-		}
-		mutex_lock(&z->lock);
-		{
-			u64 t0 = ktime_get_ns();
-			ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, (u8)tx_ep),
-					   buf, total, &sent, 1000);
-			z->tx_agg_last_bulk_us = (u32)((ktime_get_ns() - t0) / 1000);
-		}
-		mutex_unlock(&z->lock);
-		if (ret) {
-			dev_warn(&z->intf->dev,
-				 "tx(agg): bulk OUT 失败 (%d) -- r40 安全阀：停止打包直到下次建立 BA 会话\n",
-				 ret);
-			z->agg_stop = true;
-			for (i = 0; i < n; i++) {
-				z->tx_dropped++;
-				zt_v_free(z, z->hw, skb[i]);
-			}
-			return ret;
-		}
-		z->tx_frames += sub;
-		z->tx_agg_xfers++;
-		z->tx_agg_mpdus += sub;
-		/*
-		 * r43 聚合拥塞预测：bulk 耗时 ≥ agg_pred_us ⇒ 设备侧排队在变深
-		 * （r34 实测死前 113 µs→2.7 ms），立刻进入冷却期，期间不再打包、
-		 * 全部走已证稳定的单帧路径；冷却到期自动恢复（不是 agg_stop 那种硬停）。
-		 * 默认 agg_pred_us=0 ⇒ 本段完全不执行，行为与之前逐字节一致。
-		 */
-		if (agg_pred_us > 0 && agg_pred_cool_ms > 0 &&
-		    z->tx_agg_last_bulk_us >= (u32)agg_pred_us) {
-			z->agg_pred_until = jiffies +
-				msecs_to_jiffies(agg_pred_cool_ms);
-			z->agg_pred_last_us = z->tx_agg_last_bulk_us;
-			z->agg_pred_hits++;
-			dev_info(&z->intf->dev,
-				 "agg-pred: bulk %u us >= %d us ⇒ 冷却 %d ms 走单帧（第 %lu 次）\n",
-				 z->tx_agg_last_bulk_us, agg_pred_us,
-				 agg_pred_cool_ms, z->agg_pred_hits);
-		}
-		/* 聚合帧此刻才真正上线，现在才允许进 done[] 报状态 */
-		for (j = 0; j < sub; j++)
-			done[k++] = skb[agg_idx[j]];
-		/* 2026-10-03：每 bulk 一条 dev_info 在洪泛下就是打印洪流
-		 * （实测把 TXQ 排水拖到 0.5 Mbit/s），改为 tx_diag 门控。 */
-		if (tx_diag)
-			dev_info(&z->intf->dev,
-				 "tx(agg): %d 单元 / %d 字节 / bulk 耗时 %u us（累计 %u 次 / %u MPDU）\n",
-				 sub, total, z->tx_agg_last_bulk_us,
-				 (u32)z->tx_agg_xfers, (u32)z->tx_agg_mpdus);
-	}
-
-	/*
-	 * 批次之外的帧（stop..n-1，或 sub<2 退化时的 0..n-1）：逐帧走单帧路径。
-	 * 此前这些帧在两个提前 break 分支里被静默丢弃（没发出也没释放）。
-	 */
-	for (i = stop; i < n; i++) {
-		if (zt_v_tx_skb(z, skb[i])) {
-			z->tx_dropped++;
-			zt_v_free(z, z->hw, skb[i]);
-			continue;
-		}
-		z->tx_path_frames++;
-		done[k++] = skb[i];
-	}
-
-	for (i = 0; i < k; i++) {
-		z->tx_path_frames++;
-		zt_tx_report_status(z, z->hw, done[i], false);
-	}
-	return 0;
-}
-
-/*
- * 抓包里厂商 2.4G probe request 的原样重放（WLAN 头 + 28 字节描述符 + 111 字节帧）。
- * 只改两处：描述符 +0x0e 的序号、DS 参数（数组下标 80）改成当前信道。
- */
-static const u8 vendor_probe_139[147] = {
-	0x57, 0x4c, 0x41, 0x4e, 0x8b, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
-	0x6f, 0x00, 0x00, 0x07, 0x00, 0xff, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x00,
-	0x40, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xb4, 0x01,
-	0x1a, 0x00, 0x12, 0x64, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
-	0x00, 0x00, 0x01, 0x08, 0x02, 0x04, 0x0b, 0x16, 0x0c, 0x12, 0x18, 0x24,
-	0x32, 0x04, 0x30, 0x48, 0x60, 0x6c, 0x03, 0x01, 0x01, 0x2d, 0x1a, 0xff,
-	0x09, 0x1b, 0xff, 0xff, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x2c, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0xbf, 0x0c, 0x91, 0x71, 0x90, 0x03, 0xfa, 0xff, 0x68, 0x01, 0xfa,
-	0xff, 0x68, 0x01, 0xff, 0x16, 0x23, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
-	0x02, 0xe0, 0x2f, 0x64, 0x0d, 0xc0, 0x6f, 0x04, 0x82, 0x30, 0x00, 0xfa,
-	0xff, 0xfa, 0xff,
-};
-
-/*
- * 厂商 5G probe request 的原样重放：WLAN 头 8 + 28 字节描述符 + 102 字节帧 = 138，补零到 144。
- * 与 2.4G 模板的差异（re/REPORT_5GHZ.md §2.2/§2.3）：Supported Rates 换成纯 OFDM、删掉
- * Extended Supported Rates(50) 与 DS 参数(3)，厂商 IE(191)/(255) 载荷不同。
- * 注意：5G 帧里没有任何"当前信道"字节，数组下标 80 落在 HT Capabilities 载荷内，
- * 绝不能像 2.4G 那样写信道号（那会破坏 HT Capabilities 的 MCS 集，见报告 §2.4）。
- * 与抓包逐字节核对：python tools/verify_probe_5g.py
- */
-static const u8 vendor_probe_5g[144] = {
-	0x57, 0x4c, 0x41, 0x4e, 0x82, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
-	0x66, 0x00, 0x00, 0x07, 0x00, 0xff, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x00,
-	0x40, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xb4, 0x01,
-	0x1a, 0x00, 0x12, 0x64, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
-	0x00, 0x00, 0x01, 0x08, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c,
-	0x2d, 0x1a, 0xff, 0x09, 0x1b, 0xff, 0xff, 0x00, 0x00, 0x01, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x2c, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0x00, 0x00, 0x00, 0xbf, 0x0c, 0xb1, 0x71, 0x90, 0x03, 0xfa, 0xff,
-	0x0c, 0x03, 0xfa, 0xff, 0x0c, 0x03, 0xff, 0x16, 0x23, 0x00, 0x00, 0x02,
-	0x00, 0x00, 0x00, 0x04, 0xe0, 0x2f, 0x64, 0x0d, 0xc0, 0x6f, 0x04, 0x80,
-	0x30, 0x00, 0xfa, 0xff, 0xfa, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-};
-
-/* 频率 -> 信道号（用 wiphy 表里的 hw_value，2484 因此得到 14 而不是 (f-2407)/5=15） */
-static u8 zt_chan_hw_value(struct zt_dev *z, u16 freq)
-{
-	struct ieee80211_channel *c;
-
-	if (!READ_ONCE(z->hw))
-		return 0;
-	c = ieee80211_get_channel(z->hw->wiphy, freq);
-	return c ? (u8)c->hw_value : 0;
-}
-
-static int zt_scan_probe_vendor(struct zt_dev *z, u16 freq)
-{
-	bool is_5g = freq > 2500;
-	u16 seq = z->tx_seq & 0x0fff;		/* 描述符 +0x0e 与 802.11 序号同值（78/78） */
-	u8 *b = z->txd;
-	const u8 *tpl;
-	u16 total;
-
-	if (!b)
-		return -ENODEV;
-	if (is_5g) {
-		tpl = vendor_probe_5g;
-		total = sizeof(vendor_probe_5g);
-	} else {
-		tpl = vendor_probe_139;
-		total = sizeof(vendor_probe_139);
-	}
-	memcpy(b, tpl, total);
-	put_unaligned_le16(z->tx_seq++, b + 8 + 14);	/* 描述符 +0x0e：序号 */
-	put_unaligned_le16(seq << 4, b + 8 + 28 + 22);	/* 802.11 seq_ctrl：与描述符同值 */
-	if (!is_5g)
-		b[80] = zt_chan_hw_value(z, freq);	/* DS 参数：仅 2.4G 帧有 */
-	while (total & 7)				/* 与抓包一致的 8 字节对齐 */
-		b[total++] = 0;
-	if (zt_tx_raw(z, b, total))
-		return -EIO;
-	z->tx_probes++;
-	return 0;
-}
-
-/* 广播 probe request（SSID 通配 + 速率 + HT 能力；2.4G 另有扩展速率与 DS 参数） */
-static int zt_scan_probe(struct zt_dev *z, u16 freq)
-{
-	/* 2.4G：CCK/B + OFDM 混合速率；5G：纯 OFDM（厂商 5G probe 的 rates IE，
-	 * re/REPORT_5GHZ.md §2.2）。5G 帧里没有 DS 参数 IE，也没有扩展速率 IE。 */
-	static const u8 rates_2ghz[8] = { 0x02, 0x04, 0x0b, 0x16, 0x0c, 0x12, 0x18, 0x24 };
-	static const u8 xrates_2ghz[4] = { 0x30, 0x48, 0x60, 0x6c };
-	static const u8 rates_5ghz[8] = { 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c };
-	static const u8 ht[28] = {
-		0x2d, 0x1a, 0xff, 0x09, 0x1b, 0xff, 0xff, 0x00, 0x00, 0x01,
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x01, 0x01, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	};
-	bool is_5g = freq > 2500;
-	u16 seq = z->tx_seq & 0x0fff;
-	u8 f[24 + 2 + 10 + 6 + 3 + sizeof(ht)];
-	u16 n = 24;
-
-	put_unaligned_le16(0x0040, f + 0);	/* probe request */
-	put_unaligned_le16(0x0000, f + 2);
-	memset(f + 4, 0xff, 6);			/* DA = 广播 */
-	memcpy(f + 10, z->mac, 6);		/* SA = 本机 MAC */
-	memset(f + 16, 0xff, 6);		/* BSSID = 广播 */
-	put_unaligned_le16(seq << 4, f + 22);	/* 序号（描述符 +0x0e 由 zt_tx_frame 用同值） */
-
-	f[n++] = 0x00; f[n++] = 0x00;		/* SSID：通配 */
-	f[n++] = 0x01; f[n++] = 8;
-	memcpy(f + n, is_5g ? rates_5ghz : rates_2ghz, 8); n += 8;
-	if (!is_5g) {
-		f[n++] = 0x32; f[n++] = sizeof(xrates_2ghz);
-		memcpy(f + n, xrates_2ghz, sizeof(xrates_2ghz)); n += sizeof(xrates_2ghz);
-		f[n++] = 0x03; f[n++] = 0x01;	/* DS 参数 = 当前信道（仅 2.4G） */
-		f[n++] = zt_chan_hw_value(z, freq);
-	}
-	memcpy(f + n, ht, sizeof(ht)); n += sizeof(ht);
-
-	if (zt_tx_frame(z, f, n))
-		return -EIO;
-	z->tx_probes++;
 	return 0;
 }
 
@@ -3323,11 +1497,6 @@ static void zt_note_msg(struct zt_dev *z, const u8 *frame, int len)
 		return;
 	id = get_unaligned_le16(frame + 8);
 	z->ipc_hist[((id >> 8) & 7) << 8 | (id & 0xff)]++;	/* fw: task = id >> 8 */
-	if (ipc_log > 0 && id != 0x0011 && id != 0x0023) {
-		ipc_log--;
-		dev_info(&z->intf->dev, "ipc %#06x len %d: %*phN\n", id, len,
-			 min_t(int, len - 8, 40), frame + 8);
-	}
 	for (i = 0; i < 16; i++) {
 		if (z->seen_ids[i] == id) {
 			z->seen_cnt[i]++;
@@ -3413,19 +1582,6 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 	st = IEEE80211_SKB_RXCB(skb);
 	memset(st, 0, sizeof(*st));
 
-	if (rx_prot_log > 0) {		/* diag: protected data frames as delivered */
-		u16 fc0 = get_unaligned_le16(payload);
-
-		static const u8 ours_oui[4] = { 0x02, 0x00, 0x00, 0x00 };
-
-		if ((fc0 & 0x000c) == 0x0008 && flen >= 32 && !memcmp(payload + 10, ours_oui, 4)) {
-			rx_prot_log--;
-			pr_info("zt9612: rxprot t%04x hlen %u flen %u fc %04x desc %*phN | iv %*phN | tail %*phN\n",
-				type, hlen, flen, fc0, 48, d, 8, payload + (((fc0 & 0x88) == 0x88) ? 26 : 24),
-				8, payload + flen - 8);
-		}
-	}
-
 	/*
 	 * Vendor RX status (FUN_14000b460), statinfo = u32 at descriptor +0x24, HE
 	 * mpdu_status: decr_type = bits 5:2, decr_err bit 6, undef_err bit 7, fcs_err bit 8,
@@ -3439,7 +1595,7 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 	 * unless decr_type is 15 or it is a protected Auth (shared key).
 	 * The vendor strips no bytes; mac80211 removes the IV (GENERATE_IV keys).
 	 */
-	if (vendor_ctl) {
+	{
 		u32 si = get_unaligned_le32(d + 0x24);
 		u8 dt = (si >> 2) & 0xf;
 		u16 fc1 = get_unaligned_le16(payload);
@@ -3478,58 +1634,6 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 v_drop:
 		dev_kfree_skb_any(skb);
 		return;
-	}
-
-	/*
-	 * 加密帧臂（key_rx_en，实验）：装 key 后固件的解密帧形态未知 ——
-	 * aic8800 同族固件解密后 IV(8B)/MIC(8B) 仍留在 MPDU 里（aicwf 变体驱动
-	 * 按 decr_status 手工剥离），标准版语义则是 DECRYPTED|IV_STRIPPED|
-	 * MMIC_STRIPPED（固件剥净）。判别路径：
-	 *   0 = 原样上交（配 /dev/zt9612 dump：对比装 key 前后同一 MSDU 的
-	 *       MPDU 长度差 16B ⇒ IV/MIC 还在；差 0 ⇒ 固件剥净）；
-	 *   1 = 驱动剥 IV+MIC（WEP 4+4 / CCMP·TKIP 8+8，按 z->key_cipher_fw）
-	 *       + 三标志（aicwf 形态假设）；
-	 *   2 = 不剥 + 三标志（剥净假设）；  3 = 不剥 + 仅 DECRYPTED。
-	 * 只处理 protected 数据帧（fc bit14 且 type=data）；统计 rx_key_*。
-	 */
-	if (key_rx_en && READ_ONCE(z->key_installed)) {
-		u16 fc = get_unaligned_le16(payload);
-
-		if ((fc & 0x4000) && (fc & 0x000c) == 0x0008) {
-			z->rx_key_seen++;
-			if (key_rx_en == 2) {
-				st->flag |= RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED |
-					    RX_FLAG_MMIC_STRIPPED;
-				z->rx_key_arm[2]++;
-			} else if (key_rx_en == 3) {
-				st->flag |= RX_FLAG_DECRYPTED;
-				z->rx_key_arm[3]++;
-			} else if (key_rx_en == 1) {
-				u8 hdr = 24;
-				u8 strip;
-
-				if ((fc & 0x808c) == 0x8088)	/* QoS data */
-					hdr += 2;
-				if (z->key_cipher_fw == 0 || z->key_cipher_fw == 3)
-					strip = 8;	/* WEP 4(IV)+4(ICV) */
-				else
-					strip = 16;	/* CCMP/TKIP 8(IV)+8(MIC) */
-				if (flen >= hdr + strip + 1) {
-					memmove(skb->data + hdr,
-						skb->data + hdr + strip / 2,
-						flen - hdr - strip);
-					skb_trim(skb, flen - strip);
-					st->flag |= RX_FLAG_DECRYPTED |
-						    RX_FLAG_IV_STRIPPED |
-						    RX_FLAG_MMIC_STRIPPED;
-					z->rx_key_arm[1]++;
-				} else {
-					z->rx_key_short++;
-				}
-			} else {
-				z->rx_key_arm[0]++;
-			}
-		}
 	}
 v_done:
 
@@ -3637,59 +1741,6 @@ static void zt_rx_complete(struct urb *urb)
 	int len = urb->actual_length;
 	u8 *rxb = urb->transfer_buffer;	/* one of rx_urbs buffers */
 
-	/*
-	 * 临时诊断（默认关闭）：USB 层每收到一笔 WLAN 传输打一行。
-	 * 数据帧（0x0000/0x0004）额外打印 fc/addr1/protected 位 + RX 描述符
-	 * 未定字段（re/REPORT_RX_DESC.md §6：+0x0D/0F/10/12/24/25，速率/PHY
-	 * 弱候选）——#MCS-RX-DEAF 判别用：ping 风暴期间若 a1=本机、prot=1 的
-	 * 数据帧出现在 USB 层而 ping 不通 ⇒ 丢在注入/mac80211 层；若完全不
-	 * 出现 ⇒ 固件没交上来。beacon/probe-resp 只留 5 条作速率字段基线，
-	 * 重连后的 4-way EAPOL（prot=0 单播数据）与 ping 回包（prot=1）在同一
-	 * 窗口内直接对照。预算 = 模块参数 rx_debug：`echo N > .../rx_debug`。
-	 */
-	if (rx_debug_left > 0 && urb->status == 0 && len >= 8 &&
-	    !memcmp(rxb, "WLAN", 4)) {
-		u16 dh = get_unaligned_le16(rxb + 4);
-		u16 dt = get_unaligned_le16(rxb + 6);
-		static unsigned int rx_dbg_bcn;
-		static unsigned int rx_dbg_ipc;
-
-		if ((dt == T_RX_DATA0 || dt == T_RX_DATA4) &&
-		    dh >= (dt == T_RX_DATA4 ? 52 : 48) + 24 && 8 + dh <= len) {
-			u16 dlen = (dt == T_RX_DATA4) ? 52 : 48;
-			const u8 *d = rxb + 8 + (dt == T_RX_DATA4 ? 4 : 0);
-			const u8 *p = rxb + 8 + dlen;	/* MPDU */
-			u16 fc = get_unaligned_le16(p);
-			bool bcn = ((fc & 0x00fc) == 0x0080 ||
-				    (fc & 0x00fc) == 0x0050);
-
-			/* beacon/probe-resp 只留 5 条基线，其余不占预算 */
-			if (!bcn || rx_dbg_bcn < 5) {
-				if (bcn)
-					rx_dbg_bcn++;
-				rx_debug_left--;
-				dev_info(&z->intf->dev,
-					 "rxp: usb_len=%d type=%#06x fc=%#06x a1=%pM prot=%d rssi=%d d0d=%02x d0f=%02x d10=%02x d12=%02x d24=%02x d25=%02x cnt=%lu/%lu/%lu/%lu/%lu left=%d\n",
-					 len, dt, fc, p + 4,
-					 !!(fc & 0x4000), (s8)d[0x0E],
-					 d[0x0D], d[0x0F], d[0x10], d[0x12],
-					 d[0x24], d[0x25],
-					 z->rx_type_cnt[0], z->rx_type_cnt[1],
-					 z->rx_type_cnt[2], z->rx_type_cnt[3],
-					 z->rx_type_cnt[4], rx_debug_left);
-			}
-		} else if (dt == 0x0100 && rx_dbg_ipc >= 2) {
-			/* IPC 心跳 ~22 条/s，只留 2 条样本，不吃预算 */
-		} else {
-			if (dt == 0x0100)
-				rx_dbg_ipc++;
-			rx_debug_left--;
-			dev_info(&z->intf->dev,
-				 "rxp: usb_len=%d hlen=%u type=%#06x (IPC/短帧) left=%d\n",
-				 len, dh, dt, rx_debug_left);
-		}
-	}
-
 	/* D9：卸载中（alive=0）不再碰任何缓冲，只回报回收完成 */
 	if (!READ_ONCE(z->alive)) {
 		if (atomic_dec_and_test(&z->rx_pending))
@@ -3702,17 +1753,9 @@ static void zt_rx_complete(struct urb *urb)
 
 		{	/* diag: bytes past the first unit (hlen + 8)? */
 			u16 h0 = get_unaligned_le16(rxb + 4);
-			int nx = ALIGN(h0 + 8, 4);
 
 			if (len > h0 + 8 + 4) {
 				z->rx_multi++;
-				if (ipc_log > 0) {
-					ipc_log--;
-					dev_info(&z->intf->dev,
-						 "rx multi: len %d unit0 t%04x h%u, tail@%d: %*phN\n",
-						 len, ftype, h0, nx, min_t(int, len - nx, 24),
-						 rxb + min(nx, len));
-				}
 			}
 		}
 
@@ -3725,11 +1768,6 @@ static void zt_rx_complete(struct urb *urb)
 			z->rx_type_cnt[2]++;
 		else if (ftype == 0x0300) {
 			z->rx_type_cnt[3]++;
-			if (ipc_log > 0) {
-				ipc_log--;
-				dev_info(&z->intf->dev, "rx t0300 len %u: %*phN\n", flen,
-					 min_t(int, flen, 64), rxb);
-			}
 		}
 		else {
 			z->rx_type_cnt[4]++;
@@ -3739,7 +1777,7 @@ static void zt_rx_complete(struct urb *urb)
 			zt_note_msg(z, rxb, len);
 
 		/* firmware indications the vendor dispatches itself (table 0x1400eb440) */
-		if (vendor_ctl && ftype == 0x0100 && len >= 16) {
+		if (ftype == 0x0100 && len >= 16) {
 			u16 mid = get_unaligned_le16(rxb + 8);
 
 			/*
@@ -3772,7 +1810,7 @@ static void zt_rx_complete(struct urb *urb)
 			}
 		}
 		/* only IPC goes to the command waiters; data frames there just fill it */
-		if ((!vendor_ctl || ftype == 0x0100) && kfifo_avail(&z->rx_fifo) >= flen + 2) {
+		if (ftype == 0x0100 && kfifo_avail(&z->rx_fifo) >= flen + 2) {
 			kfifo_in(&z->rx_fifo, (u8 *)&flen, 2);
 			kfifo_in(&z->rx_fifo, rxb, flen);
 			wake_up_interruptible(&z->rx_wait);
@@ -3808,7 +1846,7 @@ resubmit:
  */
 static int zt_rx_start(struct zt_dev *z)
 {
-	int i, n = clamp(rx_urbs, 1, ZT_RX_URBS_MAX);
+	int i, n = ZT_RX_URBS;
 
 	z->rx_urb = NULL;
 	z->rx_buf = NULL;
@@ -3928,7 +1966,7 @@ static int zt_ntf_start(struct zt_dev *z)
 		usb_fill_bulk_urb(z->ntf_urb, z->udev,
 				  usb_rcvbulkpipe(z->udev, z->ep_ntf),
 				  z->ntf_buf, 64, zt_ntf_complete, z);
-	z->ntf_log_left = ntf_log > 0 ? (unsigned long)ntf_log : 0;
+	z->ntf_log_left = 0;
 	WRITE_ONCE(z->ntf_running, true);
 	if (usb_submit_urb(z->ntf_urb, GFP_KERNEL)) {
 		WRITE_ONCE(z->ntf_running, false);
@@ -4177,42 +2215,6 @@ static struct ieee80211_supported_band zt_band_5ghz = {
 };
 
 /*
- * 实验用 HT 能力（见 ht_cap_enable 的说明）。
- * 保守声明：HT20（不含 SUP_WIDTH_20_40）+ SGI_20 + MCS 0~15（2 流）、
- * 不声明聚合相关 hw 标志，因此 mac80211 只用 HT 速率、不做 A-MPDU。
- * 射频真实能力未从固件确证，故先按能协商上的最小集合试。
- * r43（2026-10-05）：新增 ht_width40 臂，把 SUP_WIDTH_20_40 打开。
- * 动机 = r43 换 AP 对照已证明约 15 Mbit/s 是设备侧上限、与 AP 无关，
- * 而两个 AP 都提供 HT40。此前只声明 HT20，从未把 40 MHz 交给固件
- * ⇒ 这是主机侧唯一剩余入口（描述符/速率消息/RC 块已在 r42 证否）。
- */
-static const struct ieee80211_sta_ht_cap zt_ht_cap_5ghz = {
-	.ht_supported = true,
-	.cap = IEEE80211_HT_CAP_SGI_20,
-	.ampdu_factor = IEEE80211_HT_MAX_AMPDU_8K,
-	.ampdu_density = IEEE80211_HT_MPDU_DENSITY_NONE,
-	.mcs = {
-		.rx_mask = { 0xff, 0xff, 0, 0 },
-		.rx_highest = cpu_to_le16(144),	/* HT20/2SS/SGI ≈ 144.4 Mbps */
-		.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
-	},
-};
-
-/* r43：HT40 臂的能力集，额外打开 SUP_WIDTH_20_40 与 SGI_40。 */
-static const struct ieee80211_sta_ht_cap zt_ht_cap_5ghz_40 = {
-	.ht_supported = true,
-	.cap = IEEE80211_HT_CAP_SGI_20 | IEEE80211_HT_CAP_SGI_40 |
-	       IEEE80211_HT_CAP_SUP_WIDTH_20_40,
-	.ampdu_factor = IEEE80211_HT_MAX_AMPDU_8K,
-	.ampdu_density = IEEE80211_HT_MPDU_DENSITY_NONE,
-	.mcs = {
-		.rx_mask = { 0xff, 0xff, 0, 0 },
-		.rx_highest = cpu_to_le16(300),	/* HT40/2SS/SGI ≈ 300 Mbps */
-		.tx_params = IEEE80211_HT_MCS_TX_DEFINED,
-	},
-};
-
-/*
  * Capabilities as the vendor driver sets them (rwnx_wiphy_init path,
  * usbwifi_ndis650.sys FUN_14001cfc8 -> FUN_14001cba4 HT / FUN_14001cd20 VHT /
  * FUN_14001c8dc HE), from its compiled-in rwnx_mod_params (.data 0x1400eb390:
@@ -4220,9 +2222,6 @@ static const struct ieee80211_sta_ht_cap zt_ht_cap_5ghz_40 = {
  * A-MSDU, SU+MU beamformee) and the 350b:9612 device entry (.data 0x1401023f8:
  * tx_nss 2, rx_nss 2, both bands).
  */
-static bool vendor_caps = true;
-module_param(vendor_caps, bool, 0444);
-MODULE_PARM_DESC(vendor_caps, "advertise HT/VHT/HE as the vendor driver does (default 1); 0 = community caps");
 
 #define ZT_TX_NSS 2
 #define ZT_RX_NSS 2
@@ -4629,7 +2628,7 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 
 	dev_info(&z->intf->dev, "mac80211: add_interface type=%d addr=%pM\n",
 		 vif->type, vif->addr);
-	if (vendor_ctl && vif->type == NL80211_IFTYPE_STATION)
+	if (vif->type == NL80211_IFTYPE_STATION)
 		vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER;
 	if (!READ_ONCE(z->alive))
 		return 0;
@@ -4647,7 +2646,7 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 	/* MM_ADD_IF_REQ 0x0006 { u8 type; u8 mac[6]; u8 p2p } (packed, ztop path) */
 	req[0] = type;
 	memcpy(req + 1, vif->addr, 6);
-	req[7] = vif->p2p || (ap_p2p && type == 2);
+	req[7] = vif->p2p;
 	ret = zt_cmd_fifo_resp(z, 0x0006, req, 8, 0x0007, 1000, resp, &rlen);
 	if (ret || rlen < 2 || resp[1]) {
 		dev_warn(&z->intf->dev, "MM_ADD_IF type %u failed: ret %d rlen %u cfm %*ph\n",
@@ -4676,7 +2675,7 @@ static void zt_mac_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vi
 		hrtimer_cancel(&z->bcn_timer);
 		cancel_work_sync(&z->bcn_work);
 	}
-	if (!vendor_ctl || !READ_ONCE(z->alive))
+	if (!READ_ONCE(z->alive))
 		return;
 	/* rwnx_ops_remove_interface (FUN_140001360): MM_REMOVE_IF(vif_idx) */
 	mutex_lock(&z->lock);
@@ -4786,8 +2785,7 @@ static void zt_v_hid_put(struct zt_dev *z, struct sk_buff *skb)
 /* failed send: give the host id back, then free */
 static void zt_v_free(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff *skb)
 {
-	if (vendor_ctl)
-		zt_v_hid_put(z, skb);
+	zt_v_hid_put(z, skb);
 	ieee80211_free_txskb(hw, skb);
 }
 
@@ -4939,7 +2937,7 @@ static int zt_v_tx_skb(struct zt_dev *z, struct sk_buff *skb)
 {
 	int ret;
 
-	z->tx_meta = (vendor_ctl && ZT_TXM_OK(skb)) ? ZT_TXM(skb) : NULL;
+	z->tx_meta = ZT_TXM_OK(skb) ? ZT_TXM(skb) : NULL;
 	ret = zt_tx_frame(z, skb->data, skb->len);
 	z->tx_meta = NULL;
 	return ret;
@@ -4948,10 +2946,8 @@ static int zt_v_tx_skb(struct zt_dev *z, struct sk_buff *skb)
 static void zt_tx_report_status(struct zt_dev *z, struct ieee80211_hw *hw,
 				struct sk_buff *skb, bool legacy)
 {
-	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-	bool ack;
 
-	if (vendor_ctl && ZT_TXM_OK(skb)) {
+	if (ZT_TXM_OK(skb)) {
 		struct zt_txmeta *m = ZT_TXM(skb);
 
 		if (m->hid)
@@ -4960,26 +2956,10 @@ static void zt_tx_report_status(struct zt_dev *z, struct ieee80211_hw *hw,
 		zt_v_status(hw, skb, !(m->fl & ZT_TXF_NOACK), m->fl & ZT_TXF_AMPDU);
 		return;
 	}
-	if (!tx_status_on) {
-		if (legacy)
-			dev_kfree_skb_any(skb);
-		else
-			ieee80211_free_txskb(hw, skb);
-		return;
-	}
-
-	if (tx_status_probe > 0 && (z->tx_status_reports % tx_status_probe) == 0) {
-		ack = true;
-		info->flags |= IEEE80211_TX_STAT_ACK;
-		z->tx_status_ack++;
-	} else {
-		ack = false;
-		info->flags &= ~IEEE80211_TX_STAT_ACK;
-	}
-	/* 速率保持 mac80211 当初选的那个（info->control.rates[0]），不编造 */
-	z->tx_status_reports++;
-	z->tx_status_last_ack = ack;
-	ieee80211_tx_status_irqsafe(hw, skb);
+	if (legacy)
+		dev_kfree_skb_any(skb);
+	else
+		ieee80211_free_txskb(hw, skb);
 }
 
 /*
@@ -5064,7 +3044,7 @@ static void zt_v_txe_flush(struct zt_dev *z)
 		set_bit(e->idx, &z->txe_free);
 		return;
 	}
-	usb_fill_bulk_urb(e->urb, z->udev, usb_sndbulkpipe(z->udev, (u8)tx_ep),
+	usb_fill_bulk_urb(e->urb, z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
 			  e->buf, e->off, zt_v_txe_done, e);
 	e->urb->transfer_flags |= URB_ZERO_PACKET;
 	usb_anchor_urb(e->urb, &z->txe_anchor);
@@ -5200,7 +3180,7 @@ static void zt_v_txe_flush_l(struct zt_dev *z)
 static void zt_tx_one(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff *skb,
 		      bool legacy)
 {
-	if (vendor_ctl && v_async && z->txe && ZT_TXM_OK(skb)) {
+	if (z->txe && ZT_TXM_OK(skb)) {
 		int r;
 
 		mutex_lock(&z->lock);
@@ -5241,94 +3221,25 @@ static void zt_tx_work(struct work_struct *w)
 	int n, i;
 
 	for (;;) {
-		/*
-		 * 1) 传统 .tx 路径登记进来的 skb
-		 *
-		 * 2026-10-01 实测：**本内核把数据帧走这条路**（不是注释原先写的
-		 * "TXQ 才是主路径"）—— 13k 帧的真实流量下 TXQ 分支一次都没被走到。
-		 *
-		 * 2026-10-03（r26）重开聚合：旧回归（tx_blast 1.26 Mbit/s、
-		 * ping 90% 丢包）的根因是当时的三个缺陷组合——① 批内skb 泄漏/
-		 * 重复 report（2026-10-01 已修，见 zt_tx_agg_send 内注释）、
-		 * ② 没有 BA 会话却仍打包（ba_valid 门当时恒假，现在 fmt=7 +
-		 * TX_START 已能建立）、③ 一次只喂 1 帧导致打包永不成立。
-		 * 现按正确语义重开：攒最多 ZT_AGG_SUBFRAMES 帧交给
-		 * zt_tx_agg_send——它内部按 {sta_valid, ba_valid, prot, 长度}
-		 * 逐帧三选一（聚合 / 单帧），不合格帧自动走尾部单帧循环，
-		 * 顺序保持（先冲攒批再单发）。ampdu_en=0 时行为与 0.3.2 完全一致。
-		 */
-		struct sk_buff *batch[ZT_AGG_SUBFRAMES];
-		int cnt = 0;
-		bool again = false;
-
+		/* 1) frames queued by .tx */
 		while ((skb = skb_dequeue(&z->txq))) {
 			z->tx_legacy_frames++;
-			/*
-			 * 预筛（r26）：只有"聚合合格"帧才进批——数据+Protected+
-			 * 单播+长度窗+会话门。不合格帧（ping/ARP/广播）直接走
-			 * zt_tx_one（持锁、已证 1800fps 快路径），避免把它们喂进
-			 * agg_send 的"无锁 zt_tx_frame"旁路（R23 实测：喂进去后
-			 * 整批退化时吞吐塌 35 倍）。
-			 */
-			if (ampdu_en && !agg_block && !z->agg_stop &&
-			    (agg_max_xfers <= 0 ||
-			     (int)z->tx_agg_attempts < agg_max_xfers) &&
-			    !time_before(jiffies, z->agg_pred_until) &&
-			    cnt < ZT_AGG_SUBFRAMES) {
-				u8 *d = skb->data;
-				u16 fl = skb->len;
-				bool elig = z->sta_valid && z->ba_valid &&
-					    fl >= 4 && ((d[0] & 0x0c) == 0x08) &&
-					    (d[1] & 0x40) && !(d[4] & 0x01) &&
-					    fl <= 1572 &&
-					    (agg_min_len <= 0 || (int)fl >= agg_min_len);
-				if (elig) {
-					batch[cnt++] = skb;
-					if (cnt == ZT_AGG_SUBFRAMES) {
-						zt_tx_agg_send(z, batch, cnt, &again);
-						cnt = 0;
-					}
-					continue;
-				}
-			}
-			/* 不合格/阀门关：先冲攒批保持顺序，再走快路径单发 */
-			if (cnt) {
-				zt_tx_agg_send(z, batch, cnt, &again);
-				cnt = 0;
-			}
 			zt_tx_one(z, z->hw, skb, true);
 		}
-		if (cnt)
-			zt_tx_agg_send(z, batch, cnt, &again);
-		(void)again;	/* 批内所有帧都已在 agg_send 内发出/释放，again 仅提示继续喂 */
 
-		/* 2) TXQ 路径：取出本轮被唤醒的队列，逐个 dequeue 到空 */
+		/* 2) the TXQs woken since the last pass, each drained until empty */
 		spin_lock_irqsave(&z->txq_lock, flags);
 		n = z->txq_n;
 		memcpy(pend, z->txq_pend, n * sizeof(pend[0]));
 		z->txq_n = 0;
 		spin_unlock_irqrestore(&z->txq_lock, flags);
-		if (tx_diag)
-			dev_info(&z->intf->dev,
-				 "txpath: legacy=%lu txq=%lu agg_xfers=%lu agg_multi=%lu txq_pend=%d wakes=%lu works=%lu pred=%lu/%u us\n",
-				 z->tx_legacy_frames, z->tx_txq_frames,
-				 z->tx_agg_xfers, z->tx_agg_multi, n,
-				 z->txq_wakes, ++z->txq_works,
-				 z->agg_pred_hits, z->agg_pred_last_us);
 		zt_v_txe_flush_l(z);		/* comp queue drained */
 		if (!n)
 			return;
 		for (i = 0; i < n; i++) {
 			/*
-			 * 2026-10-01 定案：出队必须走 mac80211 规定的**调度循环**：
-			 *     schedule_start(ac) → next_txq(ac) → tx_dequeue()* → return_txq() → …
-			 * 只调 `ieee80211_tx_dequeue_ni()` 是不够的 —— 实测现象：
-			 * `txpath: legacy=… txq=0 … txq_pend=1` 反复出现（mac80211 不停
-			 * 唤醒队列，我们一帧都取不到），数据帧卡在 TXQ 里出不去
-			 * ⇒ ARP 不解析、**每个 AP 的 DHCP 都拿不到租约**、网关 ping 100% 丢包，
-			 * 而扫描/关联/四次握手（走 .tx 路径）全部正常。
-			 * 内核头文件（mac80211.h）明确：schedule_start 必须在 next_txq/return_txq
-			 * 之前调用；next_txq 返回的队列用完要用 return_txq 还回去。
+			 * mac80211's scheduling loop: schedule_start(ac), next_txq(ac),
+			 * tx_dequeue() until empty, return_txq(), ..., schedule_end(ac).
 			 */
 			u8 ac = pend[i]->ac;
 			int rounds = 0;
@@ -5340,78 +3251,24 @@ static void zt_tx_work(struct work_struct *w)
 
 				if (!txq)
 					break;
-				/* 防止在 work 里无界循环（每轮至少发一帧才会继续） */
-				if (++rounds > ZT_AGG_MAX_BLOCKS * ZT_AGG_SUBFRAMES)
+				/* bounded: each round must send at least one frame */
+				if (++rounds > ZT_TXQ_MAX_ROUNDS)
 					break;
-
-				/*
-				 * 进程上下文必须用 _ni 版本：7.0 的
-				 * ieee80211_tx_dequeue() 带 in_softirq 断言
-				 * （踩坑记录见 docs/04 的 D14）。
-				 * RCU 只护"出队"这一步 —— 之后 USB 传输会睡眠。
-				 *
-				 * ampdu_en=1 时攒一批再一次 bulk：mac80211 一次只给一个
-				 * MPDU，把多个 MPDU 拼进同一次传输是驱动的事（zt_tx_agg_send）。
-				 */
-				if (ampdu_en && !agg_block && !z->agg_stop &&
-				    (agg_max_xfers <= 0 ||
-				     (int)z->tx_agg_attempts < agg_max_xfers) &&
-				    !time_before(jiffies, z->agg_pred_until)) {
-					struct sk_buff *batch[ZT_AGG_SUBFRAMES];
-					int cap = agg_max_units > 0 &&
-						  agg_max_units < ZT_AGG_SUBFRAMES ?
-						  agg_max_units : ZT_AGG_SUBFRAMES;
-					int cnt = 0;
-					bool again = false;
-
-					/*
-					 * r34：排水必须排到**真空**（dequeue 返回 NULL），
-					 * 不能用 again 当"队列已空"信号——again=false 只表示
-					 * "本批干净发完"，批满（cnt==cap）干净发完时同样是
-					 * false ⇒ 旧代码每轮 wake 只排一个 bulk（≤3 帧）就
-					 * return_txq，积压要等下一次 wake（实测 wake 率
-					 * 1.5~30/s）⇒ 正是 R22-R33 的 1 帧/wake 计量现象。
-					 * 修复后与单帧分支同语义：dequeue 返回 NULL 才退出。
-					 */
-					for (;;) {
-						while (cnt < cap) {
-							rcu_read_lock();
-							skb = ieee80211_tx_dequeue_ni(z->hw, txq);
-							rcu_read_unlock();
-							if (!skb)
-								break;
-							if (vendor_ctl)
-								zt_v_tx_meta(z, txq->sta, skb);
-							batch[cnt++] = skb;
-						}
-						if (!cnt)
-							break;
-						sent_any = true;
-						z->tx_txq_frames += cnt;
-						zt_tx_agg_send(z, batch, cnt, &again);
-						cnt = 0;
-					}
-				} else {
-					for (;;) {
-						rcu_read_lock();
-						skb = ieee80211_tx_dequeue_ni(z->hw, txq);
-						rcu_read_unlock();
-						if (!skb)
-							break;
-						if (vendor_ctl)
-							zt_v_tx_meta(z, txq->sta, skb);
-						sent_any = true;
-						z->tx_txq_frames++;
-						zt_tx_one(z, z->hw, skb, false);
-					}
+				for (;;) {
+					/* process context: the _ni variant; RCU only around the dequeue */
+					rcu_read_lock();
+					skb = ieee80211_tx_dequeue_ni(z->hw, txq);
+					rcu_read_unlock();
+					if (!skb)
+						break;
+					zt_v_tx_meta(z, txq->sta, skb);
+					sent_any = true;
+					z->tx_txq_frames++;
+					zt_tx_one(z, z->hw, skb, false);
 				}
 
 				ieee80211_return_txq(z->hw, txq, false);
-				/*
-				 * 本轮该队列没发出任何帧 ⇒ mac80211 的调度器会认为
-				 * 它"还需要时间"，继续 next_txq() 只会拿到同一个队列，
-				 * 死循环。必须跳出。
-				 */
+				/* nothing sent: next_txq() would return the same queue forever */
 				if (!sent_any)
 					break;
 			}
@@ -5454,22 +3311,12 @@ static int zt_mac_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 		goto idle;
 	freq = hw->conf.chandef.chan->center_freq;
 	mutex_lock(&z->lock);
-	/* 厂商在发第一帧之前会补一遍使能序列（SET_IDLE / 0x0104 / SET_FILTER），
-	 * 顺序是"使能序列 → SET_CHANNEL → TX"。扫描路径有自己的前置序列，
-	 * 关联/数据路径（mac80211 通过 config 切信道）必须在这里补上。 */
-	if (tx_prep && zt_scan_setup(z))
-		dev_warn(&z->intf->dev, "config: 前置序列失败\n");
 	/* vendor FUN_140001c20 -> FUN_140006510 -> (ztop) FUN_14001fa30: chandef */
 	if (zt_set_chandef(z, &hw->conf.chandef))
 		dev_warn(&z->intf->dev, "config: 切到 %u MHz 无 CFM\n", freq);
 	else
 		dev_info(&z->intf->dev, "config: 信道 -> %u MHz w%d c1 %u\n", freq,
 			 hw->conf.chandef.width, hw->conf.chandef.center_freq1);
-	if (tx_prep && scan_end) {
-		u8 v = 0;	/* the replayed sequence ends in 0x0104{1}: close it */
-
-		zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000);
-	}
 	mutex_unlock(&z->lock);
 idle:
 	/* rwnx_ops_config (Windows FUN_140001c20): IEEE80211_CONF_CHANGE_IDLE ->
@@ -5522,8 +3369,7 @@ static void zt_mac_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *cont
 		ieee80211_free_txskb(hw, skb);
 		return;
 	}
-	if (vendor_ctl)
-		zt_v_tx_meta(z, control ? control->sta : NULL, skb);
+	zt_v_tx_meta(z, control ? control->sta : NULL, skb);
 	skb_queue_tail(&z->txq, skb);
 	schedule_work(&z->tx_work);
 }
@@ -5547,32 +3393,6 @@ static void zt_mac_configure_filter(struct ieee80211_hw *hw, unsigned int change
 	mutex_unlock(&z->lock);
 }
 
-/* M3.3：关联状态观测（认证/关联是否走通，先看 bss_info 回调） */
-static void zt_mac_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-				    struct ieee80211_bss_conf *info, u64 changed)
-{
-	struct zt_dev *z = zt_from_hw(hw);
-
-	if (vendor_ctl)
-		return zt_v_bss_info_changed(hw, vif, info, changed);
-	dev_info(&z->intf->dev, "bss_info: changed=%#llx assoc=%d aid=%u bssid=%pM\n",
-		 changed, vif->cfg.assoc, (unsigned int)vif->cfg.aid, info->bssid);
-
-	/*
-	 * 实验（sta_add_en，默认 0）：关联完成后把站点注册给固件，
-	 * 让数据帧描述符能带上固件分配的 sta_idx（见 re/REPORT_TX_SESSION.md）。
-	 * 注意：**断开的清理不受开关影响** —— 否则运行期把 sta_add_en 改成 0 再重连，
-	 * 会留下一个"仍然有效"的本地会话（sta_valid=true），描述符继续带旧 sta_idx。
-	 */
-	if (!(changed & BSS_CHANGED_ASSOC))
-		return;
-	if (vif->cfg.assoc) {
-		if (sta_add_en)
-			zt_sta_add(z, vif->cfg.aid, info->bssid);
-	} else {
-		zt_sta_del(z);
-	}
-}
 /* ------------------------------------------------------------------ M3.2 扫描 */
 
 /*
@@ -5675,20 +3495,6 @@ static void zt_scan_work(struct work_struct *w)
 		if (zt_cmd_fifo(z, 0x0010, chan, 12, 0x0011, 1000))
 			dev_warn(&z->intf->dev, "scan: 切换信道 %u 无 CFM\n", f);
 		msleep(20);			/* 让信道先稳定（厂商 SET_CHANNEL→TX 中位 16ms） */
-		if (scan_probe) {
-			struct ieee80211_channel *ch = z->hw ?
-				ieee80211_get_channel(z->hw->wiphy, f) : NULL;
-
-			/* DFS/NO_IR 信道不做主动探测（合规；这些标志由 cfg80211 按
-			 * 当前监管域打在信道表上）。默认是被动扫描，不受影响。 */
-			if (ch && (ch->flags & (IEEE80211_CHAN_NO_IR |
-						IEEE80211_CHAN_RADAR)))
-				z->scan_probe_skip++;
-			else if (scan_probe == 1)
-				zt_scan_probe(z, f);
-			else
-				zt_scan_probe_vendor(z, f);
-		}
 		msleep(ZT_SCAN_DWELL_MS);
 	}
 	done = !aborted;
@@ -5701,7 +3507,7 @@ static void zt_scan_work(struct work_struct *w)
 
 		zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000);	/* 回到 idle */
 	}
-	if (scan_end && READ_ONCE(z->alive)) {
+	if (READ_ONCE(z->alive)) {
 		u8 v = 0;	/* vendor sw_scan_complete: 0x0104{0}; fw beacons stop while 1 */
 
 		zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000);
@@ -5718,7 +3524,7 @@ out:
 	/* v0.3 阶段 B 观测：上报开关状态与计数（关掉时三项都是 0） */
 	dev_info(&z->intf->dev,
 		 "scan: TX status 上报 tx_status=%d probe=1/%d 已报=%lu 标ACK=%lu 末次ack=%d\n",
-		 tx_status_on, tx_status_probe, z->tx_status_reports,
+		 0, 100, z->tx_status_reports,
 		 z->tx_status_ack, z->tx_status_last_ack);
 	dev_info(&z->intf->dev,
 		 "scan: RX type 0x0000=%lu 0x0004=%lu 0x0100=%lu 0x0300=%lu 其它=%lu(last=%#06x)\n",
@@ -5778,12 +3584,6 @@ static int zt_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	return 0;
 }
 
-/*
- * mac80211 的 ampdu_action。契约（mac80211.h @ampdu_action）：
- * TX_START 时必须先准备好会话，再调 `ieee80211_start_tx_ba_cb_irqsafe()`；
- * TX_STOP_CONT 之后调 `ieee80211_stop_tx_ba_cb_irqsafe()`；FLUSH 不需要回调。
- * RX 方向：返回 -EOPNOTSUPP 拒绝下行 BA（见 RX_START 分支内的判别实验注释）。
- */
 static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
 		    u8 *resp, u16 rmax, u16 *rlen);
 
@@ -5864,63 +3664,12 @@ static int zt_v_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *
 	}
 }
 
-static int zt_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-			       struct ieee80211_ampdu_params *params)
-{
-	struct zt_dev *z = zt_from_hw(hw);
-	struct ieee80211_sta *sta = params->sta;
-
-	if (vendor_ctl)
-		return zt_v_mac_ampdu_action(hw, vif, params);
-
-	switch (params->action) {
-	case IEEE80211_AMPDU_TX_START:
-		/* 记录 mac80211 给的参数：这是"设备为何立刻掉线"的第一手线索 */
-		dev_info(&z->intf->dev,
-			 "ampdu_action TX_START: tid=%u ssn=%u buf_size=%u amsdu=%d\n",
-			 params->tid, params->ssn, params->buf_size, params->amsdu);
-		if (zt_ba_add(z, (u8)params->tid, params->buf_size, params->ssn))
-			return -EIO;
-		ieee80211_start_tx_ba_cb_irqsafe(vif, sta->addr, params->tid);
-		return 0;
-	case IEEE80211_AMPDU_TX_STOP_CONT:
-		zt_ba_del(z, (u8)params->tid);
-		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, params->tid);
-		return 0;
-	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
-		zt_ba_del(z, (u8)params->tid);
-		return 0;
-	case IEEE80211_AMPDU_TX_OPERATIONAL:
-		dev_info(&z->intf->dev, "AMPDU operational (tid=%u bufsz=%u)\n",
-			 params->tid, params->buf_size);
-		return 0;
-	case IEEE80211_AMPDU_RX_START:
-		z->ba_rx_start++;
-		/*
-		 * 拒绝下行聚合（2026-10-01 判别实验，re/DRIVER_PROGRESS.md 第 15 轮）：
-		 * 接受 RX BA（原实现只回成功、不配置固件）后，ch161 实测 RX 引擎
-		 * 数秒内退化 → BEACON-LOSS → 断开循环；legacy（ht_cap_enable=0）同信道 96s
-		 * ping 11/11 稳定。固件 RX 路径对 A-MPDU 接收未做任何适配，
-		 * 让 mac80211 DECLINE AP 的 ADDBA、AP 回退单帧下行；
-		 * 上行聚合（TX BA，主线目标）由 TX_START 分支处理，不受影响。
-		 */
-		return -EOPNOTSUPP;
-	case IEEE80211_AMPDU_RX_STOP:
-		z->ba_rx_stop++;
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
-}
-
 
 /* ================================================================== vendor control
  *
  * The ztop branch of the vendor's rwnx_send_* (usbwifi_ndis650.sys msg-ops table
  * 0x1400db770), one function per message, same packed layouts and IDs.  The
  * mac80211 ops below are the vendor's rwnx_ops_* (ops table 0x1400eb010).
- * vendor_ctl=0 keeps the community driver's station-only paths.
  */
 
 
@@ -5932,8 +3681,6 @@ static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
 	u16 rl = 0;
 	int ret;
 
-	if (vctl_log)
-		dev_info(&z->intf->dev, "vmsg %#06x len %u: %*phN\n", id, len, min_t(int, len, 48), b);
 	ret = zt_cmd_fifo_resp(z, id, b, len, wait ? id + 1 : -1, 1000, tmp, &rl);
 	if (ret) {
 		dev_warn(&z->intf->dev, "vmsg %#06x: %s\n", id,
@@ -6703,13 +4450,11 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.configure_filter = zt_mac_configure_filter,
 	/* 本内核把 TXQ 路径定为必选：alloc_hw 会检查 wake_tx_queue 是否存在 */
 	.wake_tx_queue = zt_mac_wake_tx_queue,
-	.bss_info_changed = zt_mac_bss_info_changed,
+	.bss_info_changed = zt_v_bss_info_changed,
 	/* M3.2：被动扫描（只听 beacon），probe request 的 TX 留到 M3.4 */
 	.hw_scan = zt_mac_hw_scan,
-	/* 实验：A-MPDU 聚合（ampdu_en=1 时才会被 mac80211 调用） */
-	.ampdu_action = zt_mac_ampdu_action,
-	/* 实验：固件密钥（key_en=1 时生效；WPA 聋态修复主线，44B 布局已用户态实测） */
-	.set_key = zt_mac_set_key,
+	.ampdu_action = zt_v_mac_ampdu_action,
+	.set_key = zt_v_mac_set_key,
 	.sta_add = zt_v_mac_sta_add,
 	.sta_remove = zt_v_mac_sta_remove,
 	.sta_rc_update = zt_v_mac_sta_rc_update,
@@ -6746,54 +4491,27 @@ static void zt_mac_register(struct zt_dev *z)
 	 * 结果是 iw scan 里完全没有 "signal:" 行（实测过）。
 	 */
 	ieee80211_hw_set(hw, SIGNAL_DBM);
-	if (vendor_ctl) {		/* "ztop_none_rc": firmware LMAC picks the rates */
-		ieee80211_hw_set(hw, HAS_RATE_CONTROL);
-		/* FUN_140003f60: aggregation always on, 64-subframe windows (descinfo +0xa/+0xe) */
-		ieee80211_hw_set(hw, AMPDU_AGGREGATION);
-		hw->max_rx_aggregation_subframes = 64;
-		hw->max_tx_aggregation_subframes = 64;
-	}
+	/* "ztop_none_rc": firmware LMAC picks the rates */
+	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
+	/* FUN_140003f60: aggregation always on, 64-subframe windows (descinfo +0xa/+0xe) */
+	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	hw->max_rx_aggregation_subframes = 64;
+	hw->max_tx_aggregation_subframes = 64;
 	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MONITOR);
-	if (vendor_ctl)
-		hw->wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
+	hw->wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &zt_band_2ghz;
 	hw->wiphy->bands[NL80211_BAND_5GHZ] = &zt_band_5ghz;
-	if (vendor_caps) {
-		/* vendor FUN_140003f60 hw flags that do not change the TX skb shape;
-		 * TX_AMSDU / TX_FRAG_LIST come with the TX path (2048 B linear buffer) */
-		ieee80211_hw_set(hw, SPECTRUM_MGMT);
-		ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
-		ieee80211_hw_set(hw, SUPPORTS_HT_CCK_RATES);
-		ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
-		zt_set_caps(&zt_band_2ghz, NL80211_BAND_2GHZ);
-		zt_set_caps(&zt_band_5ghz, NL80211_BAND_5GHZ);
-		dev_info(&z->intf->dev, "vendor caps: HT40 SGI LDPC STBC GF, VHT80 MCS0-9, HE MCS0-11, %ux%u\n",
-			 ZT_TX_NSS, ZT_RX_NSS);
-	} else if (ht_cap_enable) {
-		if (ht_width40) {
-			zt_band_5ghz.ht_cap = zt_ht_cap_5ghz_40;
-			dev_info(&z->intf->dev,
-				 "experimental: 5GHz HT40 cap 已声明（SUP_WIDTH_20_40，MCS0-15）\n");
-		} else {
-			zt_band_5ghz.ht_cap = zt_ht_cap_5ghz;
-			dev_info(&z->intf->dev,
-				 "experimental: 5GHz HT cap 已声明（HT20/SGI，MCS0-15，未开聚合）\n");
-		}
-	}
-	if (ampdu_en) {
-		/*
-		 * A-MPDU 聚合：**组帧在驱动里做**，不是 mac80211 做。
-		 * mac80211 只负责按对端能力/BA 会话决定"这一帧允许聚合"，
-		 * 一次 `ieee80211_tx_dequeue()` 仍只给一个 MPDU；把它们拼进同一次
-		 * bulk 传输（zt_tx_agg）才是驱动的活。厂商抓包实测：EP5 上
-		 * 1608 / 3200 / 4808 字节的传输 = 1/2/3 个单元首尾相接。
-		 */
-		ieee80211_hw_set(hw, AMPDU_AGGREGATION);
-		hw->max_tx_aggregation_subframes = ZT_AGG_SUBFRAMES;		dev_info(&z->intf->dev,
-			 "experimental: A-MPDU 聚合已启用（驱动组帧，TX 缓冲 %u 字节，最多 %u 子帧/传输）\n",
-			 z->tx_buf_size, ZT_AGG_SUBFRAMES);
-	}
+	/* vendor FUN_140003f60 hw flags that do not change the TX skb shape;
+	 * TX_AMSDU / TX_FRAG_LIST come with the TX path (2048 B linear buffer) */
+	ieee80211_hw_set(hw, SPECTRUM_MGMT);
+	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+	ieee80211_hw_set(hw, SUPPORTS_HT_CCK_RATES);
+	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
+	zt_set_caps(&zt_band_2ghz, NL80211_BAND_2GHZ);
+	zt_set_caps(&zt_band_5ghz, NL80211_BAND_5GHZ);
+	dev_info(&z->intf->dev, "vendor caps: HT40 SGI LDPC STBC GF, VHT80 MCS0-9, HE MCS0-11, %ux%u\n",
+		 ZT_TX_NSS, ZT_RX_NSS);
 	hw->wiphy->max_scan_ssids = 1;
 	hw->queues = 4;
 	/*
@@ -6915,7 +4633,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	if (!z->ep_tx)
 		dev_warn(&intf->dev, "未找到 EP%u-OUT，TX 数据路径不可用\n", EP_TX_NUM);
 
-	z->tx_buf_size = ampdu_en ? ZT_AGG_BUF_SIZE : ZT_TX_BUF_SIZE;
+	z->tx_buf_size = ZT_TX_BUF_SIZE;
 	z->tx = kmalloc(z->tx_buf_size, GFP_KERNEL);
 	z->pl = kmalloc(MAX_PAYLOAD, GFP_KERNEL);
 	z->rx = kmalloc(ZT_RX_BUF_SIZE, GFP_KERNEL);
@@ -6924,34 +4642,26 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		ret = -ENOMEM;
 		goto err;
 	}
-	if (vendor_ctl && v_async) {
-		ret = zt_v_txe_init(z);
-		if (ret)
-			goto err;
-	}
+	ret = zt_v_txe_init(z);
+	if (ret)
+		goto err;
 	ret = kfifo_alloc(&z->rx_fifo, RX_FIFO_SIZE, GFP_KERNEL);
 	if (ret)
 		goto err;
 
 	usb_set_intfdata(intf, z);
 
-	if (do_boot) {
-		ret = zt_boot(z);
-		if (ret) {
-			dev_err(&intf->dev, "firmware boot failed: %d\n", ret);
-			goto err_kfifo;
-		}
-		dev_info(&intf->dev, "firmware loaded\n");
-	} else {
-		dev_info(&intf->dev, "do_boot=0: reusing already running firmware\n");
+	ret = zt_boot(z);
+	if (ret) {
+		dev_err(&intf->dev, "firmware boot failed: %d\n", ret);
+		goto err_kfifo;
 	}
+	dev_info(&intf->dev, "firmware loaded\n");
 
-	if (do_init) {
-		ret = zt_run_init(z);
-		if (ret) {
-			dev_err(&intf->dev, "init sequence failed: %d\n", ret);
-			goto err_kfifo;
-		}
+	ret = zt_run_init(z);
+	if (ret) {
+		dev_err(&intf->dev, "init sequence failed: %d\n", ret);
+		goto err_kfifo;
 	}
 
 	z->last_hb = jiffies;
