@@ -38,7 +38,6 @@
 #define ZT_PID		0x9612
 #define EP_OUT_NUM	8
 #define EP_IN_NUM	4
-#define EP_NTF_NUM	2		/* EP2-IN：厂商 TX 期间每次都在读的 6 字节通知通道（见 ntf_log） */
 
 #define ZT_BLOCK_SIZE	488
 #define SETTINGS_ADDR	0x210CE700
@@ -101,6 +100,7 @@
 #define ZT_MAX_MTU	1500
 #define RX_FIFO_SIZE	(64 * 1024)
 #define HB_INTERVAL_MS	5000
+#define ZT_RX_URBS	16		/* bulk-IN reads kept in flight (vendor pool 0x180) */
 
 /* M3.2 扫描 */
 #define ZT_MAX_SCAN_CH	48		/* 2.4G 14 + 5G 25；厂商一轮扫 39 个信道，留余量 */
@@ -135,35 +135,71 @@
 
 struct zt_tim_req { u8 vif, set; u16 aid; };
 
+struct zt_txmeta;
+
 struct zt_dev {
-	/* vendor_ctl: TX metadata of the frame being built (FUN_140008ec8 sw_txhdr) */
-	const void		*tx_meta;
-	/* host ids 1..31 for frames that need a firmware confirm (FUN_140009658) */
-	spinlock_t		hid_lock;
-	struct sk_buff		*hid_skb[32];
-	unsigned long		hid_when[32];
-	u8			hid_next;
-	/* MM_PRIMARY_TBTT_IND -> beacon push (FUN_1400048c0 -> FUN_1400081e0) */
-	struct work_struct	bcn_work;
-	struct ieee80211_vif	*bcn_vif;
-	bool			bcn_on;
-	u32			tbtt_cnt, ackrep_cnt, bcn_cnt, rx_multi;
-	u32			rrm_cnt;		/* 0x0601 per-station statistics seen */
-	u16			tx_rate_cfg[10];	/* 0x0601 current TX rate per fw sta_idx */
-	/* 0x020c channel survey, cumulative per channel (ms) */
-	spinlock_t		surv_lock;
-	struct { u16 freq; s8 noise; u64 time, busy; } surv[64];
-	u32			surv_cnt;
-	unsigned long		tx_rate_when[10];
-	u32			rx_v_drop[4];
-	u32			rx_bcn_ours;
-	u32			bcnloss_cnt;	/* MM_CONNECTION_LOSS_IND seen */
-	/* vendor TX engine (FUN_140030a04/FUN_14003120c/FUN_140031854), v_async */
+	struct usb_device	*udev;
+	struct usb_interface	*intf;
+	struct ieee80211_hw	*hw;
+	struct mutex		lock;		/* serialises all host->firmware messages */
+	bool			alive;		/* cleared on disconnect: no more USB I/O */
+	bool			mac_started;	/* between drv_start and drv_stop: RX may go up */
+	u8			ep_out;		/* EP8 bulk OUT: control messages */
+	u8			ep_in;		/* EP4 bulk IN: everything from the device */
+	u8			ep_tx;		/* EP5 bulk OUT: frames */
+	u8			*tx;		/* control message buffer */
+	u8			*pl;		/* control message body */
+	u8			*rx;		/* synchronous receive / kfifo frame buffer */
+	u8			*txd;		/* synchronous frame TX buffer */
+	u8			*mac;
+
+	/* bulk-IN reads; IPC frames go to rx_fifo for the command waiters */
+	struct urb		*rx_urbs[ZT_RX_URBS];
+	int			rx_n;
+	atomic_t		rx_pending;
+	struct completion	rx_done;	/* last in-flight read has completed */
+	bool			rx_running;
+	struct kfifo		rx_fifo;
+	wait_queue_head_t	rx_wait;
+
+	/* heartbeat 0x05c2, or the firmware watchdog resets the device */
+	struct delayed_work	hb_work;
+	unsigned long		last_hb;
+	u32			hb_seq;
+
+	/* hw_scan: one work item steps through the channels */
+	struct work_struct	scan_work;
+	u16			scan_freqs[ZT_MAX_SCAN_CH];
+	int			scan_nfreqs;
+	u16			scan_freq;
+	bool			scan_aborted;
+	bool			scan_running;
+
+	/* MM_SET_FILTER value, rwnx_send_set_filter formula */
+	u32			rx_filter;
+	u32			rx_filter_or;	/* debugfs rx_filter_or: extra NXMAC bits */
+	unsigned int		fif_last;
+	u32			desc_dump;	/* debugfs: hex-dump the next N RX descriptors */
+
+	/* firmware VIF created by add_interface */
+	u8			fw_vif_type;
+	u8			fw_vif_inst;
+	bool			fw_vif_valid;
+	/* station mode: the AP's firmware sta_idx, for frames without TX metadata */
+	u8			sta_idx;
+	bool			sta_valid;
+
+	/* .tx and wake_tx_queue only queue; tx_work (process context) sends */
+	struct sk_buff_head	txq;
+	struct work_struct	tx_work;
+	struct ieee80211_txq	*txq_pend[ZT_MAX_PEND_TXQ];
+	int			txq_n;
+	spinlock_t		txq_lock;
+	/* TX metadata of the frame being built (FUN_140008ec8 sw_txhdr) */
+	const struct zt_txmeta	*tx_meta;
+
+	/* vendor TX engine (FUN_140030a04 / FUN_14003120c / FUN_140031854) */
 	struct zt_txe		*txe;		/* ZT_TXE_N aggregate controls */
-	struct work_struct	ba_work;	/* none_tx_status BA starts, out of irq */
-	spinlock_t		ba_lock;
-	int			ba_n;
-	struct { u8 a1[ETH_ALEN], a2[ETH_ALEN], tid; } ba_q[8];
 	struct zt_txe		*txe_cur;	/* being filled */
 	unsigned long		txe_free;	/* bitmap of idle controls */
 	spinlock_t		txe_lock;
@@ -171,170 +207,54 @@ struct zt_dev {
 	struct usb_anchor	txe_anchor;
 	atomic_t		txe_inflight;	/* units submitted, not completed */
 	bool			txe_stopped;	/* mac80211 queues stopped by us */
-	u32			txe_xfers, txe_units, txe_multi, txe_err;	/* diag: beacons from 02:00:00:00:* */	/* fcs, decr_err, prot-but-unenc, bad decr_type */
-	/* beacon timer (fw_bcn) / host ids (ack_rep): see zt_v_bcn_timer / zt_v_tx_meta */
+
+	/* host ids 1..31 for frames that need a firmware confirm (FUN_140009658) */
+	spinlock_t		hid_lock;
+	struct sk_buff		*hid_skb[32];
+	unsigned long		hid_when[32];
+	u8			hid_next;
+
+	/* BA sessions started from TX status (none_tx_status), out of irq */
+	struct work_struct	ba_work;
+	spinlock_t		ba_lock;
+	int			ba_n;
+	struct { u8 a1[ETH_ALEN], a2[ETH_ALEN], tid; } ba_q[8];
+
+	/* AP mode: beacon template push and per-interval BC/MC release */
+	struct work_struct	bcn_work;
+	struct ieee80211_vif	*bcn_vif;
+	bool			bcn_on;
 	struct hrtimer		bcn_timer;
 	u16			bcn_int;	/* TU */
-	unsigned long		tbtt_last;	/* jiffies of the last MM_PRIMARY_TBTT_IND */
-	u32			ipc_hist[2048];	/* debugfs ipc_hist: per msg id (task<<8 | idx) */
-	/* vendor_ctl: set_tim is atomic; the vendor sends MM 0x42 non-blocking */
+
+	/* set_tim may be atomic; the vendor sends MM 0x42 non-blocking */
 	struct work_struct	tim_work;
 	spinlock_t		tim_lock;
 	struct zt_tim_req	tim_q[16];
 	u8			tim_head, tim_tail;
-	struct usb_device	*udev;
-	struct usb_interface	*intf;
-	u8			ep_out;
-	u8			ep_in;
-	u8			*tx;
-	u8			*pl;
-	u8			*rx;
-	u8			*mac;
 
-	struct urb		*rx_urb;
-#define ZT_RX_URBS_MAX	64
-#define ZT_RX_URBS	16	/* bulk-IN reads kept in flight (vendor pool 0x180) */
-	struct urb		*rx_urbs[ZT_RX_URBS_MAX];
-	int			rx_n;
-	atomic_t		rx_pending;
-	u8			*rx_buf;
-	struct kfifo		rx_fifo;
-	wait_queue_head_t	rx_wait;
-	bool			rx_running;
-	bool			alive;		/* 拔出/卸载后置 0，停止一切 USB IO */
-	bool			mac_started;	/* hw 是否已 start（drv_start/drv_stop），RX 注入的门控 */
-	struct completion	rx_done;	/* 在途 rx_urb 回收信号（D9） */
-
-	/*
-	 * 实验（对应 re/REPORT_TX_RE.md 的 C1）：EP2-IN 的 6 字节通知通道。
-	 * 厂商驱动在每一次 EP5-OUT 前后都在读它；本驱动此前完全没有接管。
-	 * 假设：固件要等主机取走通知才放行下一帧 —— 若是这样，仅"读起来"就能提高 TX 吞吐
-	 * （实测厂商 Windows 驱动上传 95.3 Mbit/s vs 本驱动 3.65 Mbit/s）。
-	 */
-	u8			ep_ntf;
-	bool			ntf_is_int;
-	u8			ntf_interval;
-	struct urb		*ntf_urb;
-	u8			*ntf_buf;
-	bool			ntf_running;
-	struct completion	ntf_done;
-	unsigned long		ntf_count;
-	unsigned long		ntf_bytes;
-	unsigned long		ntf_log_left;
-
-	struct delayed_work	hb_work;
-	unsigned long		last_hb;
-	u32			hb_seq;
-
-	/* M3.2 扫描：hw_scan 在工作队列里逐个信道切换，期间把 RX 帧交给 mac80211 */
-	struct work_struct	scan_work;
-	u16			scan_freqs[ZT_MAX_SCAN_CH];
-	int			scan_nfreqs;
-	u16			scan_freq;
-	bool			scan_active;
-	bool			scan_aborted;
-	bool			scan_running;
-
-	/* M3.4 TX：EP5-OUT + 28 字节描述符 */
-	u8			ep_tx;
-	u8			*txd;
-	u16			tx_seq;
-	unsigned long		tx_frames;
-	/* 实验：固件站点会话（见 sta_add_en / re/REPORT_STA_ADD_LAYOUT.md） */
-	u8			sta_idx;	/* MM_STA_ADD_CFM 分配的站点索引 */
-	bool			sta_valid;
-	u16			sta_aid;
-	u8			sta_bssid[6];
-	unsigned long		sta_add_ok;
-	unsigned long		sta_add_fail;
-	/* 实验：固件密钥（见 key_en / key_rx_en，re/DRIVER_PROGRESS.md 第 19 轮） */
-	bool			key_installed;	/* 任一 KEY_ADD 成功后置位，断开清除 */
-	u8			key_cipher_fw;	/* 最后装入的固件 cipher（RX 剥离臂用） */
-	u8			key_hw_idx;	/* KEY_ADD_CFM 回的固件 key 槽位（DEL 用） */
-	unsigned long		key_add_ok;
-	unsigned long		key_add_fail;
-	unsigned long		key_del_skip;	/* DISABLE_KEY 未下发固件的次数 */
-	unsigned long		key_sw_skip;	/* key_en=2 臂：拒绝装固件 key 的次数 */
-	u32			rx_key_seen;	/* 装 key 后收到的 protected 数据帧 */
-	u32			rx_key_arm[4];	/* key_rx_en 各臂实际处理帧数 */
-	u32			rx_key_short;	/* 臂1：帧太短没剥的帧数 */
-	/* 实验：A-MPDU 聚合（见 ampdu_en） */
-	u16			tx_buf_size;	/* 运行期 TX 缓冲长度（聚合时更大） */
-	u8			ba_tid;
-	bool			ba_valid;
-	/*
-	 * r40 安全阀：**一次聚合 bulk 失败（-71/-19 那一类）之后停止打包**。
-	 * 理由：失败说明已经进入固件的致命区（短单元或链路已劣化），此时继续打包
-	 * 会把"一次断言死亡"升级成文档 D6 的 -110 深挂死（今天实测过一次，要拔插）。
-	 * 下一次成功建立 BA 会话时清零（会随重连自动恢复）。
-	 */
-	bool			agg_stop;
-	unsigned long		ba_add_ok;
-	unsigned long		ba_add_fail;
-	unsigned long		ba_rx_start;
-	unsigned long		ba_rx_stop;
-	unsigned long		tx_agg_xfers;	/* 聚合：一次传输里装多个 MPDU 的次数 */
-	unsigned long		tx_agg_mpdus;	/* 聚合：被聚合发送的 MPDU 总数 */
-	u32			tx_agg_last_bulk_us; /* 聚合：最近一次 bulk OUT 的 USB 耗时（诊断） */
-	unsigned long		tx_legacy_frames;	/* 走传统 .tx 路径的帧数（实测主路径） */
-	unsigned long		tx_txq_frames;	/* 走 TXQ（wake_tx_queue）路径的帧数 */
-	unsigned long		tx_agg_attempts;/* 聚合：尝试打包的次数（受 agg_max_xfers 限制） */
-	unsigned long		tx_agg_multi;	/* 聚合：真正装了 >1 个单元的传输次数 */
-	unsigned long		tx_agg_last;	/* 聚合：上次传输的 jiffies（agg_gap_us 节流用） */
-	/* r43 聚合拥塞预测（见 agg_pred_us 的说明） */
-	unsigned long		agg_pred_until;	/* 冷却截止 jiffies；当前时间在此之前 = 不打包 */
-	unsigned long		agg_pred_hits;	/* 预测器触发次数（诊断） */
-	u32			agg_pred_last_us; /* 触发时记录的 bulk 耗时（诊断） */
-	unsigned long		tx_probes;
-	unsigned long		scan_probe_skip;	/* DFS/NO_IR 信道跳过的主动探测数 */
-	unsigned long		scan_ch_5g;		/* 本次扫描实际切到的 5G 信道数 */
-	unsigned long		rx_frames_5g;		/* 描述符频率 > 2500 的 RX 帧数 */
-	unsigned long		rx_beacons;
-	unsigned long		rx_probe_resp;
-	/* 观测：扫描期间收到的帧类型分布 + 未识别的 IPC 消息 id */
-	unsigned long		rx_type_cnt[5];	/* 0:0x0000 1:0x0004 2:0x0100 3:0x0300 4:其它 */
-	u16			last_other_type;
-	u16			unk_ids[4];
-	unsigned long		unk_cnt[4];
-	/* 观测：设备发来的所有 IPC 消息 id（对比厂商抓包，找缺失的通知） */
-	u16			seen_ids[16];
-	unsigned long		seen_cnt[16];
-	/* 观测：RX 状态量的来源（描述符真值 vs 兜底），扫描结束时打印 */
-	unsigned long		rx_freq_desc;	/* 用描述符 +0x2A 频率的帧数 */
-	unsigned long		rx_freq_fb;	/* 描述符频率不可用 → 退回扫描信道 */
-	unsigned long		rx_freq_ne_scan;/* 描述符频率 != 当前扫描信道 */
-	unsigned long		rx_rssi_fb;	/* RSSI 越界 → 退回 -50 的帧数 */
+	/* 0x0601: current TX rate_config per firmware sta_idx */
+	u16			tx_rate_cfg[10];
+	unsigned long		tx_rate_when[10];
+	/* 0x020c channel survey, cumulative per channel (ms) */
+	spinlock_t		surv_lock;
+	struct { u16 freq; s8 noise; u64 time, busy; } surv[64];
 
 	struct miscdevice	misc;
 	bool			misc_ok;
 
-	struct ieee80211_hw	*hw;
+	/* statistics (debugfs) */
+	unsigned long		tx_frames;
 	unsigned long		tx_dropped;
-	/* M3.3：mac80211 的发送队列 + 提交工作。.tx 可能在软中断上下文被调用，
-	 * 而 usb_bulk_msg() 会睡眠，所以入队与提交必须分开。 */
-	struct sk_buff_head	txq;
-	struct work_struct	tx_work;
-	unsigned long		tx_path_frames;
-	/* v0.3 阶段 B：TX status 上报计数（观测用） */
-	unsigned long		tx_status_reports;
-	unsigned long		tx_status_ack;
-	bool			tx_status_last_ack;
-	/* wake_tx_queue 只登记"哪个队列有活"，提交在 tx_work 里做 */
-	struct ieee80211_txq	*txq_pend[ZT_MAX_PEND_TXQ];
-	int			txq_n;
-	spinlock_t		txq_lock;
-	unsigned long		txq_overflow;
-	unsigned long		txq_wakes;	/* r34: wake_tx_queue 调用次数（含重复登记） */
-	unsigned long		txq_works;	/* r34: tx_work 实际运行次数 */
-
-	struct mutex		lock;
-	u32			rx_filter;	/* MM_SET_FILTER value, rwnx_send_set_filter formula */
-	u32			rx_filter_or;	/* debugfs rx_filter_or: extra NXMAC bits (experiments) */
-	unsigned int		fif_last;
-	u32			desc_dump;	/* debugfs: hex-dump the next N RX descriptors */
-	u8			fw_vif_type;	/* firmware VIF type of instance fw_vif_inst (0 = STA) */
-	u8			fw_vif_inst;
-	bool			fw_vif_valid;
+	unsigned long		txq_wakes;
+	u32			txe_xfers, txe_units, txe_multi, txe_err;
+	u32			ackrep_cnt, bcn_cnt, bcnloss_cnt, rx_multi;
+	u32			rx_v_drop[4];	/* fcs, decr_err, protected-but-clear, bad decr_type */
+	u32			rx_bcn_ours;	/* beacons from 02:00:00:00:* */
+	unsigned long		rx_beacons, rx_probe_resp;
+	unsigned long		rx_type_cnt[5];	/* WLAN type 0x0000, 0x0004, 0x0100, 0x0300, other */
+	u16			last_other_type;
+	u32			ipc_hist[2048];	/* per message id (task << 8 | index) */
 };
 
 static void zt_v_bcn_work(struct work_struct *w);
@@ -646,27 +566,8 @@ static int zt_cmd_fifo(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 			continue;
 		if (type != T_IPC || len < 8)
 			continue;
-		{
-			u16 id = get_unaligned_le16(z->rx + 8);
-			int k, slot = -1;
-
-			if (id == (u16)want_cfm)
-				return 0;
-			/* 观测：记录未预期的 IPC 消息 id（TX 确认/错误可能在里面） */
-			for (k = 0; k < 4; k++) {
-				if (z->unk_ids[k] == id) {
-					z->unk_cnt[k]++;
-					slot = -2;
-					break;
-				}
-				if (slot < 0 && z->unk_ids[k] == 0)
-					slot = k;
-			}
-			if (slot >= 0) {
-				z->unk_ids[slot] = id;
-				z->unk_cnt[slot] = 1;
-			}
-		}
+		if (get_unaligned_le16(z->rx + 8) == (u16)want_cfm)
+			return 0;
 	}
 	dev_warn(&z->intf->dev, "scan: timeout waiting for cfm %#06x\n", want_cfm);
 	return -ETIMEDOUT;
@@ -1183,7 +1084,6 @@ static void zt_dbg_init(struct zt_dev *z)
 	debugfs_create_file("tx_raw", 0200, zt_dbg_root, z, &zt_dbg_tx_fops);
 	debugfs_create_file("rx_filter_or", 0600, zt_dbg_root, z, &zt_dbg_filter_fops);
 	debugfs_create_u32("desc_dump", 0600, zt_dbg_root, &z->desc_dump);
-	debugfs_create_u32("tbtt_cnt", 0400, zt_dbg_root, &z->tbtt_cnt);
 	debugfs_create_u32("rx_multi", 0400, zt_dbg_root, &z->rx_multi);
 	debugfs_create_u32("txe_xfers", 0400, zt_dbg_root, &z->txe_xfers);
 	debugfs_create_u32("txe_units", 0400, zt_dbg_root, &z->txe_units);
@@ -1209,10 +1109,6 @@ static void zt_dbg_init(struct zt_dev *z)
 	debugfs_create_u32("tx_frames", 0400, zt_dbg_root, (u32 *)&z->tx_frames);
 	/* r34：TXQ 唤醒链路计数（wake 回调次数 / tx_work 运行次数） */
 	debugfs_create_ulong("txq_wakes", 0400, zt_dbg_root, &z->txq_wakes);
-	debugfs_create_ulong("txq_works", 0400, zt_dbg_root, &z->txq_works);
-	/* C1 观测：EP2-IN 通知通道的计数（低 32 位） */
-	debugfs_create_u32("ntf_count", 0400, zt_dbg_root, (u32 *)&z->ntf_count);
-	debugfs_create_u32("ntf_bytes", 0400, zt_dbg_root, (u32 *)&z->ntf_bytes);
 }
 
 
@@ -1396,7 +1292,7 @@ static void zt_v_fill_desc(u8 *d, const struct zt_txmeta *m, const u8 *f, u16 fl
 }
 
 static int zt_tx_build(struct zt_dev *z, u8 *buf, size_t buf_size, size_t at,
-		       const u8 *frame, u16 flen, size_t stride, bool last)
+		       const u8 *frame, u16 flen)
 {
 	size_t total = at;
 	u8 *d;
@@ -1434,28 +1330,15 @@ static int zt_tx_build(struct zt_dev *z, u8 *buf, size_t buf_size, size_t at,
 		memcpy(buf + total, "WLAN", 4);
 		/* vendor hlen = desc + MPDU incl. ICV; only the MPDU bytes are sent */
 		put_unaligned_le16(TX_DESC_LEN + flen +
-				   (z->tx_meta ? ((const struct zt_txmeta *)z->tx_meta)->icv : 0),
+				   (z->tx_meta ? z->tx_meta->icv : 0),
 				   buf + total + 4);
 		put_unaligned_le16(TX_TYPE_DATA, buf + total + 6);
 		total += 8 + TX_DESC_LEN + flen;
 	}
-	{
-		size_t gran = 8;
-
-		if (!last && stride) {
-			if ((size_t)at + stride > buf_size)
-				return -ENOSPC;
-			while (total < (size_t)at + stride) {
-				if (total >= buf_size)
-					return -ENOSPC;
-				buf[total++] = 0;
-			}
-		}
-		while (total & (gran - 1)) {
-			if (total >= buf_size)
-				return -ENOSPC;
-			buf[total++] = 0;
-		}
+	while (total & 7) {
+		if (total >= buf_size)
+			return -ENOSPC;
+		buf[total++] = 0;
 	}
 	return (int)total;
 }
@@ -1471,7 +1354,7 @@ static int zt_tx_frame(struct zt_dev *z, const u8 *frame, u16 flen)
 	if (!READ_ONCE(z->alive) || !z->ep_tx || !buf)
 		return -ENODEV;
 
-	total = zt_tx_build(z, buf, z->tx_buf_size, 0, frame, flen, 0, true);
+	total = zt_tx_build(z, buf, ZT_TX_BUF_SIZE, 0, frame, flen);
 	if (total < 0)
 		return total;
 
@@ -1489,7 +1372,6 @@ static int zt_tx_frame(struct zt_dev *z, const u8 *frame, u16 flen)
 static void zt_note_msg(struct zt_dev *z, const u8 *frame, int len)
 {
 	u16 id;
-	int i, slot = -1;
 
 	if (len < 10 || memcmp(frame, "WLAN", 4))
 		return;
@@ -1497,18 +1379,6 @@ static void zt_note_msg(struct zt_dev *z, const u8 *frame, int len)
 		return;
 	id = get_unaligned_le16(frame + 8);
 	z->ipc_hist[((id >> 8) & 7) << 8 | (id & 0xff)]++;	/* fw: task = id >> 8 */
-	for (i = 0; i < 16; i++) {
-		if (z->seen_ids[i] == id) {
-			z->seen_cnt[i]++;
-			return;
-		}
-		if (slot < 0 && z->seen_ids[i] == 0)
-			slot = i;
-	}
-	if (slot >= 0) {
-		z->seen_ids[slot] = id;
-		z->seen_cnt[slot] = 1;
-	}
 }
 
 /*
@@ -1660,7 +1530,7 @@ v_done:
 			0, 1, 2, 3, -1, -1, -1, -1, 10, 8, 6, 4, 11, 9, 7, 5 };
 		const u8 *v = d + 0x0c;
 		u8 fmt = v[0] & 0xf, bw = (v[0] >> 4) & 7;
-		int c, n = 0;
+		int c;
 
 		switch (fmt) {
 		case 0: case 1:	/* NON-HT, NON-HT-DUP-OFDM */
@@ -1701,27 +1571,16 @@ v_done:
 		rssi = (s8)v[5];
 		st->chains = v[1] & 0xf;
 		for (c = 0; c < 4; c++)
-			if (st->chains & BIT(c)) {
+			if (st->chains & BIT(c))
 				st->chain_signal[c] = rssi;
-				n++;
-			}
-		if (!n)
-			z->rx_rssi_fb++;	/* vendor: "rxvect error!!! nb_chain = 0" */
 		st->signal = rssi;
 	}
 
 	freq = get_unaligned_le16(d + 0x2A);
-	if (freq > 2500)
-		z->rx_frames_5g++;
 	chan = freq ? ieee80211_get_channel(z->hw->wiphy, freq) : NULL;
-	if (chan) {
-		z->rx_freq_desc++;
-		if (freq != READ_ONCE(z->scan_freq))
-			z->rx_freq_ne_scan++;
-	} else {
+	if (!chan) {
 		/* 未注册的频段（例如 5G 尚未加进 wiphy）不能用，退回本次扫描信道，
 		 * 否则 mac80211 查不到 channel 会把这一帧丢掉。 */
-		z->rx_freq_fb++;
 		freq = READ_ONCE(z->scan_freq);
 		if (!freq)
 			freq = 2412;
@@ -1848,8 +1707,6 @@ static int zt_rx_start(struct zt_dev *z)
 {
 	int i, n = ZT_RX_URBS;
 
-	z->rx_urb = NULL;
-	z->rx_buf = NULL;
 	z->rx_n = 0;
 	init_completion(&z->rx_done);
 	atomic_set(&z->rx_pending, 0);
@@ -1876,8 +1733,6 @@ static int zt_rx_start(struct zt_dev *z)
 		z->rx_running = false;
 		return -EIO;
 	}
-	z->rx_urb = z->rx_urbs[0];
-	z->rx_buf = z->rx_urbs[0]->transfer_buffer;
 	return 0;
 }
 
@@ -1914,87 +1769,8 @@ static int zt_rx_stop(struct zt_dev *z)
 		z->rx_urbs[i] = NULL;
 	}
 	z->rx_n = 0;
-	z->rx_urb = NULL;
-	z->rx_buf = NULL;
 out:
 	return ret;
-}
-
-/*
- * EP2-IN 的 6 字节通知通道（re/REPORT_TX_RE.md 的 C1）。
- *
- * 厂商驱动在每一次 EP5-OUT 前后都在读这条通道，本驱动此前完全没有接管它；
- * 同一台机器上厂商上传 95.3 Mbit/s、本驱动 3.65 Mbit/s。假设是"固件要等主机把
- * 完成通知取走才放行下一帧"。这里先把它**持续读起来**并计数，用 ntf_log 看内容，
- * 再看 TX 吞吐是否变化 —— 先验证，不预设结论。
- */
-static void zt_ntf_complete(struct urb *urb)
-{
-	struct zt_dev *z = urb->context;
-
-	if (urb->status == 0 && urb->actual_length) {
-		unsigned int n = min_t(unsigned int, urb->actual_length, 8);
-
-		z->ntf_count++;
-		z->ntf_bytes += urb->actual_length;
-		if (z->ntf_log_left > 0) {
-			z->ntf_log_left--;
-			dev_info(&z->intf->dev, "ntf: len=%u %*phN left=%lu\n",
-				 urb->actual_length, (int)n, z->ntf_buf, z->ntf_log_left);
-		}
-	}
-	if (READ_ONCE(z->ntf_running) && READ_ONCE(z->alive))
-		usb_submit_urb(urb, GFP_ATOMIC);
-	else
-		complete(&z->ntf_done);
-}
-
-static int zt_ntf_start(struct zt_dev *z)
-{
-	if (!z->ep_ntf)
-		return 0;
-	z->ntf_buf = kmalloc(64, GFP_KERNEL);
-	z->ntf_urb = usb_alloc_urb(0, GFP_KERNEL);
-	if (!z->ntf_buf || !z->ntf_urb)
-		return -ENOMEM;
-	if (z->ntf_is_int)
-		usb_fill_int_urb(z->ntf_urb, z->udev,
-				 usb_rcvintpipe(z->udev, z->ep_ntf),
-				 z->ntf_buf, 64, zt_ntf_complete, z,
-				 z->ntf_interval ? z->ntf_interval : 1);
-	else
-		usb_fill_bulk_urb(z->ntf_urb, z->udev,
-				  usb_rcvbulkpipe(z->udev, z->ep_ntf),
-				  z->ntf_buf, 64, zt_ntf_complete, z);
-	z->ntf_log_left = 0;
-	WRITE_ONCE(z->ntf_running, true);
-	if (usb_submit_urb(z->ntf_urb, GFP_KERNEL)) {
-		WRITE_ONCE(z->ntf_running, false);
-		return -EIO;
-	}
-	dev_info(&z->intf->dev, "ntf: EP%u-IN 通知通道已接管（%s, interval=%u）\n",
-		 EP_NTF_NUM, z->ntf_is_int ? "interrupt" : "bulk", z->ntf_interval);
-	return 0;
-}
-
-/* 与 zt_rx_stop 同一套纪律：poison + 有界等待，超时宁可泄漏也不 UAF */
-static int zt_ntf_stop(struct zt_dev *z)
-{
-	if (!z->ntf_urb)
-		return 0;
-	if (READ_ONCE(z->ntf_running)) {
-		WRITE_ONCE(z->ntf_running, false);
-		usb_poison_urb(z->ntf_urb);
-		if (!wait_for_completion_timeout(&z->ntf_done, msecs_to_jiffies(2000))) {
-			dev_warn(&z->intf->dev, "ntf urb 2s 未回收，泄漏该实例\n");
-			return -ETIMEDOUT;
-		}
-	}
-	usb_free_urb(z->ntf_urb);
-	z->ntf_urb = NULL;
-	kfree(z->ntf_buf);
-	z->ntf_buf = NULL;
-	return 0;
 }
 
 /* ------------------------------------------------------------------ /dev/zt9612 */
@@ -2484,7 +2260,6 @@ static void zt_v_survey(struct zt_dev *z, const u8 *p, int len)
 			z->surv[slot].noise = (s8)p[2];
 		z->surv[slot].time += get_unaligned_le32(p + 3);
 		z->surv[slot].busy += get_unaligned_le32(p + 7);
-		z->surv_cnt++;
 	}
 	spin_unlock_irqrestore(&z->surv_lock, fl);
 }
@@ -2534,7 +2309,6 @@ static void zt_v_rrm_stat(struct zt_dev *z, const u8 *p, int len)
 {
 	int i, n = len >= 1 ? p[0] : 0;
 
-	z->rrm_cnt++;
 	for (i = 0; i < n && 0x69 + 8 * i + 4 <= len; i++) {
 		u8 idx = p[0x69 + 8 * i];
 
@@ -3012,7 +2786,6 @@ static void zt_v_txe_done(struct urb *urb)
 			z->tx_dropped++;
 			zt_v_free(z, z->hw, e->skb[i]);
 		} else {
-			z->tx_path_frames++;
 			zt_tx_report_status(z, z->hw, e->skb[i], true);
 		}
 		e->skb[i] = NULL;
@@ -3103,7 +2876,7 @@ static int zt_v_txe_add(struct zt_dev *z, struct sk_buff *skb)
 	if (at > e->off)
 		memset(e->buf + e->off, 0, at - e->off);
 	z->tx_meta = m;
-	ret = zt_tx_build(z, e->buf, ZT_TXE_BUF, at, skb->data, skb->len, 0, true);
+	ret = zt_tx_build(z, e->buf, ZT_TXE_BUF, at, skb->data, skb->len);
 	z->tx_meta = NULL;
 	if (ret < 0)
 		return ret;
@@ -3208,7 +2981,6 @@ static void zt_tx_one_sync(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_
 		zt_v_free(z, hw, skb);
 		return;
 	}
-	z->tx_path_frames++;
 	zt_tx_report_status(z, hw, skb, legacy);
 }
 
@@ -3223,7 +2995,6 @@ static void zt_tx_work(struct work_struct *w)
 	for (;;) {
 		/* 1) frames queued by .tx */
 		while ((skb = skb_dequeue(&z->txq))) {
-			z->tx_legacy_frames++;
 			zt_tx_one(z, z->hw, skb, true);
 		}
 
@@ -3263,7 +3034,6 @@ static void zt_tx_work(struct work_struct *w)
 						break;
 					zt_v_tx_meta(z, txq->sta, skb);
 					sent_any = true;
-					z->tx_txq_frames++;
 					zt_tx_one(z, z->hw, skb, false);
 				}
 
@@ -3292,8 +3062,6 @@ static void zt_mac_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *
 	}
 	if (z->txq_n < ZT_MAX_PEND_TXQ)
 		z->txq_pend[z->txq_n++] = txq;
-	else
-		z->txq_overflow++;
 out:
 	spin_unlock_irqrestore(&z->txq_lock, flags);
 	schedule_work(&z->tx_work);
@@ -3448,27 +3216,14 @@ static void zt_scan_work(struct work_struct *w)
 		aborted = true;
 		goto out;
 	}
-	/* RX 注入已改为常开，这些计数会跨扫描累计；不清零就无法用它们判断
-	 * "本次扫描有没有收到响应"（曾因此误判为没有发射）。 */
-	z->tx_frames = 0;
-	z->tx_probes = 0;
-	z->scan_probe_skip = 0;
-	z->scan_ch_5g = 0;
-	z->rx_frames_5g = 0;
 	z->rx_beacons = 0;
 	z->rx_probe_resp = 0;
-	z->rx_freq_desc = 0;
-	z->rx_freq_fb = 0;
-	z->rx_freq_ne_scan = 0;
-	z->rx_rssi_fb = 0;
-	memset(z->rx_type_cnt, 0, sizeof(z->rx_type_cnt));
 	dev_info(&z->intf->dev, "scan: 开始，%d 个信道\n", z->scan_nfreqs);
 	if (zt_scan_setup(z)) {
 		dev_warn(&z->intf->dev, "scan: 前置序列失败\n");
 		aborted = true;
 		goto out;
 	}
-	WRITE_ONCE(z->scan_active, true);
 	for (i = 0; i < z->scan_nfreqs; i++) {
 		u16 f = z->scan_freqs[i];
 
@@ -3490,8 +3245,6 @@ static void zt_scan_work(struct work_struct *w)
 		put_unaligned_le16(f, chan + 4);
 		put_unaligned_le16(20, chan + 10);
 		WRITE_ONCE(z->scan_freq, f);
-		if (f > 2500)
-			z->scan_ch_5g++;
 		if (zt_cmd_fifo(z, 0x0010, chan, 12, 0x0011, 1000))
 			dev_warn(&z->intf->dev, "scan: 切换信道 %u 无 CFM\n", f);
 		msleep(20);			/* 让信道先稳定（厂商 SET_CHANNEL→TX 中位 16ms） */
@@ -3513,43 +3266,10 @@ static void zt_scan_work(struct work_struct *w)
 		zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000);
 	}
 out:
-	WRITE_ONCE(z->scan_active, false);
 	WRITE_ONCE(z->scan_freq, 0);
 	WRITE_ONCE(z->scan_running, false);
-	dev_info(&z->intf->dev,
-		 "scan: 结束（%s）tx=%lu probe=%lu(跳过 %lu) beacon=%lu probe-resp=%lu 5G信道=%lu\n",
-		 done ? "完成" : "中止", z->tx_frames, z->tx_probes,
-		 z->scan_probe_skip, z->rx_beacons, z->rx_probe_resp,
-		 z->scan_ch_5g);
-	/* v0.3 阶段 B 观测：上报开关状态与计数（关掉时三项都是 0） */
-	dev_info(&z->intf->dev,
-		 "scan: TX status 上报 tx_status=%d probe=1/%d 已报=%lu 标ACK=%lu 末次ack=%d\n",
-		 0, 100, z->tx_status_reports,
-		 z->tx_status_ack, z->tx_status_last_ack);
-	dev_info(&z->intf->dev,
-		 "scan: RX type 0x0000=%lu 0x0004=%lu 0x0100=%lu 0x0300=%lu 其它=%lu(last=%#06x)\n",
-		 z->rx_type_cnt[0], z->rx_type_cnt[1], z->rx_type_cnt[2],
-		 z->rx_type_cnt[3], z->rx_type_cnt[4], z->last_other_type);
-	dev_info(&z->intf->dev,
-		 "scan: RX 状态来源 描述符频率=%lu 退回信道=%lu 描述符频率!=扫描信道=%lu RSSI兜底=%lu 5G帧=%lu\n",
-		 z->rx_freq_desc, z->rx_freq_fb, z->rx_freq_ne_scan, z->rx_rssi_fb,
-		 z->rx_frames_5g);
-	dev_info(&z->intf->dev,
-		 "scan: 未预期 IPC: %#06x x%lu | %#06x x%lu | %#06x x%lu | %#06x x%lu\n",
-		 z->unk_ids[0], z->unk_cnt[0], z->unk_ids[1], z->unk_cnt[1],
-		 z->unk_ids[2], z->unk_cnt[2], z->unk_ids[3], z->unk_cnt[3]);
-	dev_info(&z->intf->dev,
-		 "scan: 设备消息表(1): %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu\n",
-		 z->seen_ids[0], z->seen_cnt[0], z->seen_ids[1], z->seen_cnt[1],
-		 z->seen_ids[2], z->seen_cnt[2], z->seen_ids[3], z->seen_cnt[3],
-		 z->seen_ids[4], z->seen_cnt[4], z->seen_ids[5], z->seen_cnt[5],
-		 z->seen_ids[6], z->seen_cnt[6], z->seen_ids[7], z->seen_cnt[7]);
-	dev_info(&z->intf->dev,
-		 "scan: 设备消息表(2): %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu %#06x x%lu\n",
-		 z->seen_ids[8], z->seen_cnt[8], z->seen_ids[9], z->seen_cnt[9],
-		 z->seen_ids[10], z->seen_cnt[10], z->seen_ids[11], z->seen_cnt[11],
-		 z->seen_ids[12], z->seen_cnt[12], z->seen_ids[13], z->seen_cnt[13],
-		 z->seen_ids[14], z->seen_cnt[14], z->seen_ids[15], z->seen_cnt[15]);
+	dev_dbg(&z->intf->dev, "scan: %s, %lu beacons, %lu probe responses\n",
+		done ? "done" : "aborted", z->rx_beacons, z->rx_probe_resp);
 	mutex_unlock(&z->lock);
 
 	if (READ_ONCE(z->alive) && z->hw) {
@@ -3630,10 +3350,8 @@ static int zt_v_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *
 		if (zt_v_ba_add(z, zs->sta_idx, 1, p->tid, p->buf_size, p->ssn, &st))
 			dev_warn(&z->intf->dev, "ba_add rx: send failed\n");
 		mutex_unlock(&z->lock);
-		z->ba_rx_start++;
 		return 0;
 	case IEEE80211_AMPDU_RX_STOP:
-		z->ba_rx_stop++;
 		return 0;
 	case IEEE80211_AMPDU_TX_START:
 		zs->ba_ssn[p->tid] = p->ssn;
@@ -4101,7 +3819,6 @@ static int zt_v_mac_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vi
 	zs->valid = false;
 	if (vif->type == NL80211_IFTYPE_STATION && z->sta_idx == zs->sta_idx) {
 		z->sta_valid = false;
-		z->ba_valid = false;
 	}
 	return ret;
 }
@@ -4587,7 +4304,6 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	z->rx_filter = zt_rx_filter(0);
 	init_waitqueue_head(&z->rx_wait);
 	init_completion(&z->rx_done);
-	init_completion(&z->ntf_done);
 	z->alive = true;		/* 从这里开始才允许 USB IO */
 	INIT_DELAYED_WORK(&z->hb_work, zt_hb_work);
 	INIT_WORK(&z->scan_work, zt_scan_work);
@@ -4617,12 +4333,6 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		if (usb_endpoint_num(ep) == EP_TX_NUM && usb_endpoint_dir_out(ep) &&
 		    usb_endpoint_is_bulk_out(ep))
 			z->ep_tx = ep->bEndpointAddress;
-		/* C1：EP2-IN 的通知通道（厂商 TX 期间一直在读） */
-		if (usb_endpoint_num(ep) == EP_NTF_NUM && usb_endpoint_dir_in(ep)) {
-			z->ep_ntf = ep->bEndpointAddress;
-			z->ntf_is_int = usb_endpoint_xfer_int(ep);
-			z->ntf_interval = ep->bInterval;
-		}
 		dev_info(&intf->dev, "  ep %#04x %s\n", ep->bEndpointAddress,
 			 usb_endpoint_dir_in(ep) ? "IN" : "OUT");
 	}
@@ -4633,11 +4343,10 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	if (!z->ep_tx)
 		dev_warn(&intf->dev, "未找到 EP%u-OUT，TX 数据路径不可用\n", EP_TX_NUM);
 
-	z->tx_buf_size = ZT_TX_BUF_SIZE;
-	z->tx = kmalloc(z->tx_buf_size, GFP_KERNEL);
+	z->tx = kmalloc(ZT_TX_BUF_SIZE, GFP_KERNEL);
 	z->pl = kmalloc(MAX_PAYLOAD, GFP_KERNEL);
 	z->rx = kmalloc(ZT_RX_BUF_SIZE, GFP_KERNEL);
-	z->txd = kmalloc(z->tx_buf_size, GFP_KERNEL);
+	z->txd = kmalloc(ZT_TX_BUF_SIZE, GFP_KERNEL);
 	if (!z->tx || !z->pl || !z->rx || !z->txd) {
 		ret = -ENOMEM;
 		goto err;
@@ -4670,9 +4379,6 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		dev_err(&intf->dev, "rx urb start failed: %d\n", ret);
 		goto err_kfifo;
 	}
-	if (zt_ntf_start(z))
-		dev_warn(&intf->dev, "EP%u-IN 通知通道启动失败（继续，但 TX 吞吐可能受影响）\n",
-			 EP_NTF_NUM);
 	schedule_delayed_work(&z->hb_work, msecs_to_jiffies(HB_INTERVAL_MS));
 
 	z->misc.minor = MISC_DYNAMIC_MINOR;
@@ -4698,7 +4404,6 @@ err_kfifo:
 	z->scan_aborted = true;
 	cancel_work_sync(&z->scan_work);
 	cancel_delayed_work_sync(&z->hb_work);
-	zt_ntf_stop(z);
 	if (zt_rx_stop(z))		/* 泄漏实例，避免 use-after-free */
 		return ret;
 	kfifo_free(&z->rx_fifo);
@@ -4752,7 +4457,6 @@ static void zt_disconnect(struct usb_interface *intf)
 	}
 	zt_mac_unregister(z);
 
-	zt_ntf_stop(z);		/* 通知通道：同样有界等待 */
 	if (zt_rx_stop(z)) {
 		dev_warn(&intf->dev, "disconnected (teardown incomplete, instance leaked)\n");
 		return;
