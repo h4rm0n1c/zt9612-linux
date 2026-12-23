@@ -1,19 +1,13 @@
 # =============================================================================
 # ZT9612U Linux driver - ignore rules
 #
-# 设计原则：**公开的只有驱动源码、构建/安装脚本与开源规范文档**；
-# 内部交接文档、逆向资料、运维脚本、厂商原始文件一律留在本地。
-# 需要把这部分也公开时，删掉对应行即可（并先做一次脱敏检查）。
+# Only the driver source, the build/install scripts and the project docs are
+# committed. Vendor files, captures, reverse-engineering output, keys,
+# credentials and private notes stay local.
 # =============================================================================
 
-# ---- 本地保留：内部资料（含测试机信息 / 凭据 / 逆向报告 / 抓包）-------------
-docs/
-re/
-tools/
-firmware_from_cd/
-vendor-request.txt
-
-# ---- 厂商二进制：版权原因不入库，用户需自备（见 firmware/README.md）--------
+# ---- Vendor binaries: never committed; installed from the adapter's disc
+# ---- (see firmware/README.md) ------------------------------------------------
 *.bin
 *.sys
 *.inf
@@ -30,7 +24,7 @@ vendor/
 windows/
 Windows/
 
-# ---- 抓包与逆向产物：可能含厂商可执行片段与设备唯一信息 --------------------
+# ---- Captures and RE output: may hold vendor code and per-device data -------
 *.pcap
 *.pcapng
 *.cap
@@ -52,7 +46,7 @@ disasm/
 ghidra*/
 ida*/
 
-# ---- 内核模块构建产物 -------------------------------------------------------
+# ---- Kernel module build products --------------------------------------------
 *.o
 *.o.*
 *.ko
@@ -67,7 +61,7 @@ modules.order
 *.symvers
 *.order
 
-# ---- 模块签名密钥（绝不入库） ----------------------------------------------
+# ---- Module signing keys (never commit) ---------------------------------------
 MOK.*
 mok.key
 mok.pub
@@ -79,7 +73,7 @@ mok.pub
 signing_key.pem
 x509.genkey
 
-# ---- 凭据与私钥 -------------------------------------------------------------
+# ---- Credentials and private keys --------------------------------------------
 .ssh/
 id_rsa*
 id_ecdsa*
@@ -98,7 +92,7 @@ credentials*
 *passwd*
 *.ovpn
 
-# ---- 内部材料：交接文档 / 实验机清单 / 私有笔记 -----------------------------
+# ---- Private material: hand-over notes, test-host lists, notes ---------------
 internal/
 private/
 HANDOVER*
@@ -114,22 +108,16 @@ hosts.yml
 *.tfstate
 *.tfvars
 
-# ---- 编辑器 / 操作系统 ------------------------------------------------------
+# ---- Editors / operating systems ---------------------------------------------
 *.swp
 *.swo
 *~
 .DS_Store
 Thumbs.db
 
-# ---- 本地 AI 助手设置（含机器相关路径，不入库）-------------------------------
+# ---- Local AI assistant settings (machine-specific paths) --------------------
 .claude/
 
-# ---- mimic 调研缓存（自取公开仓库的元数据/README，不入库）--------------------
-.mimic-cache/
-
-# ---- WorkBuddy 会话数据（本地笔记，不入库） ----------------------------------
-.workbuddy/
-
-# ---- Python 缓存（ci/ 与 scripts/ 下都有 Python 脚本）------------------------
+# ---- Python caches (ci/ and scripts/ hold Python scripts) --------------------
 __pycache__/
 *.pyc

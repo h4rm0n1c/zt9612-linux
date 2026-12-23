@@ -1,57 +1,65 @@
-# 安全政策（Security Policy）
+# Security Policy
 
-## 威胁模型（先说边界）
+## Threat model
 
-本驱动跑在内核里，**USB 设备被视为"半可信输入"**：设备的描述符、消息与响应长度都由设备给出，
-驱动必须自己校验，不能假设它一定正常。具体地：
+The driver runs in the kernel and treats the USB device as semi-trusted
+input: the device supplies its descriptors, messages and response lengths,
+and the driver has to check them rather than assume they are sane.
 
-- **设备可控** ⇒ 视同不可信。可能的场景：物理接入一张被篡改/异常固件的卡。
-  属于**本地、需要物理接触**的威胁，**不是**远程可利用。
-- **不影响**：正常固件的行为不会触发这些校验分支；加固**不改变任何正常路径的行为**。
-- 现有实现的行为均来自对该卡真实抓包与实机验证；凡"设备能给什么"都按上界处理。
+- **A device under an attacker's control** is treated as untrusted, for
+  example an adapter with tampered or broken firmware plugged in. This is a
+  local threat that needs physical access, not a remote one.
+- **No effect on normal operation**: normal firmware does not reach these
+  checks, and hardening must not change any normal code path.
+- The driver's behaviour comes from captures and tests on real adapters;
+  anything the device supplies is bounded by its worst case.
 
-## 支持范围
+## Supported versions
 
-本项目处于 `0.x` 实验阶段，只维护 `main` 分支上的最新代码。
+The project is at the experimental `0.x` stage. Only the latest code on the
+main branch is maintained.
 
-## 报告漏洞
+## Reporting a vulnerability
 
-请不要开公开 issue。用 GitHub 的私密报告渠道：
+Do not open a public issue. Use GitHub's private reporting:
 
-> 仓库页面 → **Security** 标签 → **Report a vulnerability**
+> repository page -> **Security** tab -> **Report a vulnerability**
 
-或者在 issue 里只写"有一个安全问题，请提供私密联系方式"，不要贴细节。
+Or open an issue that only says "I have a security issue, please give me a
+private contact", without details.
 
-请尽量包含：受影响的版本/提交、复现步骤、影响面（提权 / 崩溃 / 数据泄漏）、
-以及你建议的修复方向。我们会在确认后于 CHANGELOG 与 release note 里致谢
-（除非你希望匿名）。
+Please include the affected version or commit, the steps to reproduce, the
+impact (privilege escalation / crash / information leak) and a suggested
+fix if you have one. Reporters are credited in `CHANGELOG.md` and the
+release notes unless they want to stay anonymous.
 
-## 已知的"非安全问题"
+## Known issues that are not security issues
 
-下面这些是**已记录的已知问题**，不是安全漏洞，请走普通 issue：
+These are documented and are not vulnerabilities; use a normal issue:
 
-| 现象 | 说明 |
+| Symptom | Notes |
 |---|---|
-| `dmesg` 出现 `taints kernel`、`/proc/sys/kernel/tainted` 非 0 | 外部模块加载的正常结果（`O` 标记），见 README |
-| 加载/卸载驱动后整机"能 ping 不能 SSH" | 已知的稳定性问题与规避方法见 README「已知问题」 |
-| 芯片挂死（`-110`）只能物理拔插 | 已知的硬件/固件行为 |
-| Secure Boot 下未签名模块被拒 | 预期行为，需注册 MOK，见 README |
+| `dmesg` shows `taints kernel`, `/proc/sys/kernel/tainted` is non-zero | Normal for an out-of-tree module (`O` flag) |
+| Repeated `rmmod` / `insmod` leaks an instance or hangs the host | See [TROUBLESHOOTING.md](TROUBLESHOOTING.md), "Known issues" |
+| A hung chip (`-110`) needs a power cycle | Hardware / firmware behaviour, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
+| Secure Boot rejects the unsigned module | Expected; sign it and enrol a MOK, see [INSTALL.md](INSTALL.md) |
 
-## 已定位并加固的项（需要异常/恶意设备才能触发）
+## Issues that need a malicious or broken device
 
-| 项 | 状态 |
+| Issue | Status |
 |---|---|
-| **设备响应的载荷长度写穿调用方缓冲**：`zt_cmd()` / `zt_cmd_fifo_resp()` 原来只按"收到的帧长 − 16"截断，**不检查调用方缓冲容量**（最小为 `resp[4]`），而设备可给到 2032 字节 ⇒ 异常/恶意设备可向内核栈写入设备可控数据（约 2 KB 上界） | **已定位并做成补丁**：`fix/cfm-resp-cap` 分支（按 `ZT_CFM_MAX_RESP` 截断 + 超长告警，6 个调用点缓冲统一）。**两套独立编译验证已过**：①目标机（Ubuntu 24.04 / kernel 7.0.0-34）与同文件未加固版本对比 —— 0 error、告警与 checkpatch CHECK 数**逐项相同**；②CI 内核矩阵 —— `6.17`（阻塞作业）+ `6.12/6.14/6.16` + `22.04` **全部 success**。**按 L2 规则，还需实机 M1/M2 + M3 回归后才并入 main** |
-| **聚合 TX 错误路径的双重释放**：`zt_tx_agg_send()` 拥有整批 skb，但循环内已释放的条目仍留在 `skb[]` 里，bulk OUT 失败时又对 `skb[0..n-1]` 整批释放 ⇒ 同一条 skb **被释放两次**。设备可触发：让 bulk OUT 端点失败/停顿，单帧发送与聚合传输会一起失败 | **已定位并做成补丁**：`fix/agg-double-free` 分支（循环内释放后置空 + 两处整批释放跳过空项，纯新增 15 行）。**真机基线对比**：编译 0 error、告警与 checkpatch（`0 errors / 26 warnings / 315 checks`）**逐项相同**；**CI 内核矩阵** `6.17` 阻塞 + `6.12/6.14/6.16` + `22.04` 全 success。**同需实机 M1/M2 + M3 回归后才并入 main** |
+| **Response payload overran the caller's buffer**: `zt_cmd()` and `zt_cmd_fifo_resp()` copied the CFM payload bounded only by the received frame length minus 16, not by the caller's 64-byte buffer, while the device can send about 8 KB, so a malicious device could write onto the kernel stack. | Fixed: both take the buffer size (`resp_max`) and bound the copy by the frame, the device's length field and the buffer. |
+| **Double free on the aggregate TX error path** (`zt_tx_agg_send()` freed entries that it later freed again when bulk OUT failed) | The old aggregate TX path was removed; TX now goes through the vendor TX engine (`zt_v_*`). |
+| **Work items re-queued during teardown** (`.wake_tx_queue`, `hw_scan`, `set_tim` and `sta_rc_update` could queue work after `zt_disconnect()` had cancelled it, running it after `kfree(z)`) | Fixed: `zt_disconnect()` cancels `scan_work`, `tim_work`, `rc_work`, `bcn_work`, `tx_work` and `ba_work` again after `ieee80211_unregister_hw()`, when nothing can queue them any more. |
 
-| **装卸路径的工作项重排窗口**：`zt_disconnect()` 先 `cancel_work_sync()`、后 `ieee80211_unregister_hw()`；这期间 `.wake_tx_queue` 与 `hw_scan` **不看 `alive`**，能把 `tx_work`/`scan_work` 重新排上，排上后不会再被取消 ⇒ 可能在 `kfree(z)` 之后执行（**use-after-free**）。设备掉出总线即可触发 | **已定位并做成补丁**：`fix/teardown-work-rearm` 分支（unregister **之后**再取消两个 work + 补一次队列清理，新增 12 行；D9 顺序不变）。**真机基线对比**：编译 0 error、告警与 checkpatch（`0 errors / 26 warnings / 315 checks`）**逐项相同**。**合并前需实机拔插一次 + M1/M2 + M3 回归**（卸载路径正是改动处） |
+## Supply chain
 
-分析细节（本地保留）：`re/REPORT_INPUT_HARDENING.md`。
-
-## 供应链注意事项
-
-- 仓库**不包含**厂商固件、Windows 驱动或任何二进制 blob；固件请从你自己设备的
-  配套材料取得，并用 `scripts/install-firmware.sh` 校验 SHA-256
-- 模块签名私钥（`MOK.priv` 等）只应存在于本机，已被 `.gitignore` 排除；
-  泄露私钥等于允许他人给内核签名，**发现泄露请立即吊销并重新生成**
-- 如果你在仓库里发现了被误提交的密钥/凭据，请按上面的渠道私密报告
+- The repository contains no vendor firmware, Windows driver or other binary
+  blob. `scripts/install-firmware.sh` (`scripts/zt9612-fwcutter.py`)
+  installs the firmware from your own adapter's driver disc and checks the
+  firmware container and its SHA-256 against the known builds.
+- Module signing keys (`MOK.priv` and friends) belong on your machine only
+  and are excluded by `.gitignore`. A leaked key lets anyone sign kernel
+  modules for your machine: revoke it and generate a new one.
+- If you find a key or credential committed to the repository by mistake,
+  report it privately as above.

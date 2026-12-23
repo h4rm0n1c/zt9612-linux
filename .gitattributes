@@ -1,4 +1,4 @@
-# 统一换行与文本判定，避免 Windows 开发/Linux 编译之间产生整文件 diff
+# Normalise line endings so editing on Windows and building on Linux do not produce whole-file diffs
 * text=auto eol=lf
 
 *.c      text diff=c

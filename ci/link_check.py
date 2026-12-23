@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""链接检查：公开文档里的**相对链接**必须指向仓库里真实存在的文件。
+"""Link check: relative links in the docs must point at files in the repository.
 
-**公开副本**：本文件位于 `ci/`，不在 .gitignore 的排除范围内，会随公开仓库发布，
-公开 CI 上一定跑得到它（见 `.github/workflows/docs.yml`）。
+Run in CI by `.github/workflows/docs.yml`.
 
-为什么只查相对链接：外部 URL 会随对方站点、网络与地域抖动，把它做成阻塞门会让 CI
-无谓变红（同类项目多用第三方 action 做全量外链检查，本仓库的既有惯例是"stdlib-only +
-只查自己能负责的东西"）。相对链接坏了 100% 是我们的问题 —— 拆分/改名文档时最容易断。
+Why only relative links: external URLs come and go with the remote site and
+the network, and making them a blocking gate would turn CI red for nothing
+(the convention here is standard library only, checking what we are
+responsible for). A broken relative link is always ours; they break when
+docs are split or renamed.
 
-规则：
-- `[文字](目标)` / `![alt](目标)` 里的**相对路径**必须存在（`#锚点` 只校验文件部分）；
-- `http(s)://`、`mailto:`、`#锚点`、`/` 开头的站点绝对路径一律跳过；
-- 代码围栏与行内代码里的内容不解析；
-- `--external` 额外对 http(s) 链接做一次 HEAD 探测，**只提示不判失败**（需要联网，默认关闭）。
+Rules:
+- the relative path in `[text](target)` / `![alt](target)` must exist
+  (for `file#anchor` only the file part is checked);
+- `http(s)://`, `mailto:`, `#anchor` and site-absolute `/...` targets are
+  skipped;
+- code fences and inline code are not parsed;
+- `--external` also sends a HEAD request to each http(s) link; the result is
+  informational only (needs network, off by default).
 
-用法：
-    python ci/link_check.py              # 只查相对链接；有问题退出码 1
-    python ci/link_check.py -v           # 打印扫过的 markdown 文件数
-    python ci/link_check.py --external   # 另做外链探测（信息性）
-    python ci/link_check.py --root DIR   # 手动指定仓库根
+Usage:
+    python ci/link_check.py              # relative links only; exit 1 on problems
+    python ci/link_check.py -v           # also print the number of markdown files scanned
+    python ci/link_check.py --external   # also probe external links (informational)
+    python ci/link_check.py --root DIR   # repository root given by hand
 
-只读脚本。退出码：0 = 全部可解析；1 = 有相对链接指向不存在的文件。
+Read-only. Exit status: 0 = all resolve; 1 = a relative link points at a
+missing file.
 """
 from __future__ import annotations
 
@@ -31,10 +36,7 @@ import sys
 import urllib.parse
 import urllib.request
 
-SKIP_DIRS = {
-    ".git", "re", "firmware_from_cd", ".workbuddy", ".mimic-cache",
-    "__pycache__", "node_modules",
-}
+SKIP_DIRS = {".git", "__pycache__", "node_modules"}
 FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})")
 INLINE_CODE_RE = re.compile(r"`+[^`]*`+")
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*([^)\s]+?)(?:\s+\"[^\"]*\")?\s*\)")
@@ -56,7 +58,7 @@ def iter_markdown(root: str):
 
 
 def strip_code(text: str) -> list[tuple[int, str]]:
-    """去掉代码围栏与行内代码，返回 [(行号, 处理后的行)]。"""
+    """Drop code fences and inline code; return [(line number, remaining line)]."""
     out: list[tuple[int, str]] = []
     fence: str | None = None
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -88,10 +90,10 @@ def main() -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
-    parser = argparse.ArgumentParser(description="相对链接检查")
-    parser.add_argument("-v", "--verbose", action="store_true", help="打印扫过的文件数")
-    parser.add_argument("--external", action="store_true", help="额外探测外链（只提示）")
-    parser.add_argument("--root", default=os.getcwd(), help="仓库根（默认当前目录）")
+    parser = argparse.ArgumentParser(description="relative link check")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print the number of files scanned")
+    parser.add_argument("--external", action="store_true", help="also probe external links (informational)")
+    parser.add_argument("--root", default=os.getcwd(), help="repository root (default: current directory)")
     args = parser.parse_args()
 
     root = find_root(args.root)
@@ -117,10 +119,10 @@ def main() -> int:
                 checked += 1
                 resolved = os.path.normpath(os.path.join(os.path.dirname(path), local))
                 if not os.path.exists(resolved):
-                    problems.append(f"{rel}:{lineno}: 相对链接指向不存在的文件：{target}")
+                    problems.append(f"{rel}:{lineno}: relative link to a missing file: {target}")
 
     if args.verbose:
-        print(f"已扫描 {scanned} 个 markdown 文件，校验 {checked} 条相对链接（根：{root}）")
+        print(f"scanned {scanned} markdown files, checked {checked} relative links (root: {root})")
 
     if args.external:
         bad: list[tuple[str, str]] = []
@@ -128,18 +130,18 @@ def main() -> int:
             if not external_ok(url):
                 bad.append((rel, url))
         if bad:
-            print(f"外链探测：{len(bad)}/{len(external)} 条不可达（仅提示，不判失败）")
+            print(f"external links: {len(bad)}/{len(external)} unreachable (informational, not a failure)")
             for rel, url in bad:
-                print(f"  提示：{rel}: {url}")
+                print(f"  note: {rel}: {url}")
 
     if problems:
-        print(f"发现 {len(problems)} 条坏链接。相对链接必须指向仓库里真实存在的文件"
-              f"（改名/拆文档时最容易断）。", file=sys.stderr)
+        print(f"{len(problems)} broken link(s). Relative links must point at files that exist "
+              f"(they break when docs are renamed or split).", file=sys.stderr)
         for item in problems:
             print(f"  {item}", file=sys.stderr)
         return 1
 
-    print("OK：所有相对链接都能解析到真实文件")
+    print("OK: all relative links resolve to existing files")
     return 0
 
 

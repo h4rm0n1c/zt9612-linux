@@ -1,76 +1,82 @@
 ---
-name: Bug report / 问题报告
-about: 加载失败、dmesg 报错、设备异常等
+name: Bug report
+about: Load failures, dmesg errors, adapter misbehaving
 title: ''
 labels: bug
 assignees: ''
 ---
 
 <!--
-中文/英文都可以。请尽量把下面的信息填全 —— 无线网卡驱动的问题几乎都能从
-dmesg 与 lsusb 里看出来；信息缺失时只能来回问，效率很低。
+Please fill in as much as you can. Almost every Wi-Fi driver problem shows
+up in dmesg and lsusb; without them we have to ask back and forth.
+
+The quickest way to gather sections 1-4 is
+  sudo ./scripts/collect-debug-info.sh
+and attaching the file it writes. Its output contains your host name, MAC
+addresses, SSIDs and possibly IP addresses: review and mask them first.
 -->
 
-## 1. 硬件与系统
+## 1. Hardware and system
 
-- 网卡型号 / 外壳丝印：
-- `lsusb | grep -i 350b` 的输出：
-- `uname -a`：
-- 发行版与版本：
-- Secure Boot 状态（`mokutil --sb-state`）：
+- Adapter model / label on the case:
+- Output of `lsusb | grep -i 350b`:
+- `uname -a`:
+- Distribution and version:
+- Secure Boot state (`mokutil --sb-state`):
 
-## 2. 安装方式
+## 2. Installation
 
 - [ ] `install-driver.sh`
 - [ ] `install-driver.sh --dkms`
-- [ ] 手动 `make` + `make install`
-- [ ] 其他（说明）
+- [ ] `make` + `make install` by hand
+- [ ] Other (describe)
 
-固件是否已安装？请贴上校验结果：
+Is the firmware installed? Paste the checksums:
 
 ```bash
 sha256sum /lib/firmware/zt9612_fw.bin /lib/firmware/zt9612_settings.bin
-# 期望 8562003c...  (219076 B)  /  58c2d73a...  (212 B)
+# zt9612_fw.bin should match a build listed in firmware/README.md;
+# zt9612_settings.bin is 207 bytes
 ```
 
-## 3. 驱动状态
+## 3. Driver state
 
 ```bash
 modinfo zt9612 | head -20
 lsmod | grep zt9612
-ls -l /dev/zt9612
-cat /proc/sys/kernel/tainted      # 外部模块加载后非 0 是正常的
+grep . /sys/module/zt9612/parameters/*
+cat /proc/sys/kernel/tainted      # non-zero is normal once an out-of-tree module is loaded
 ```
 
-## 4. dmesg（关键部分）
+## 4. dmesg (relevant part)
 
 ```bash
 sudo dmesg -C
-sudo modprobe zt9612      # 或 sudo insmod ...
+sudo modprobe zt9612      # or sudo insmod ...
 sudo dmesg | tail -60
 ```
 
 ```
-（把 dmesg 贴在这里）
+(paste dmesg here)
 ```
 
-## 5. 现象描述
+## 5. What happens
 
-- 期望发生什么：
-- 实际发生什么：
-- 是否可复现（每次 / 偶尔 / 只出现一次）：
-- 设备最终处于哪个状态：`f179`（光驱）/ `9612`（网卡）/ 完全消失
+- What you expected:
+- What happened:
+- Reproducible (every time / sometimes / once):
+- Final state of the adapter: `f179` (disc) / `9612` (Wi-Fi) / gone
 
-## 6. 已经尝试过
+## 6. Already tried
 
-- [ ] 物理拔插网卡（拔下等 10 秒）
-- [ ] 重启机器
-- [ ] 重新切模式（`sudo eject /dev/sr0`）
-- [ ] 换了另一个 USB 口 / 换了根线
-- [ ] 关闭 Secure Boot 或完成 MOK 注册
+- [ ] Unplugged the adapter for 10 seconds and plugged it back in
+- [ ] Rebooted
+- [ ] Switched the mode again (`sudo eject /dev/srN`)
+- [ ] Another USB port / another cable
+- [ ] Turned Secure Boot off or enrolled the MOK
 
-## 7. 其他
+## 7. Other
 
-- 这个网卡在 Windows 上是否正常工作：
-- 之前是否有某个版本/某次改动后开始出问题：
-- 补充说明：
+- Does the adapter work on Windows:
+- Did it start after a particular version or change:
+- Anything else:

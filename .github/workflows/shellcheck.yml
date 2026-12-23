@@ -20,17 +20,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 安装 shellcheck
+      - name: Install shellcheck
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
 
-      - name: error 级别（阻塞）
+      - name: Error level (blocking)
         run: |
           find . -type f -name '*.sh' -not -path './.git/*' -print0 \
             | xargs -0 -n1 shellcheck --severity=error
 
-      - name: warning 级别（仅提示）
+      - name: Warning level (informational)
         run: |
           find . -type f -name '*.sh' -not -path './.git/*' -print0 \
             | xargs -0 -n1 shellcheck --severity=warning || true

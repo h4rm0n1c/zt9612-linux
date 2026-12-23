@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# 供 dkms.conf 调用：按可用内存限制并行编译数，避免小内存机器 OOM。
-# （不要在终端里直接跑，它是给 DKMS 用的。）
+# Called from dkms.conf: limits the number of parallel compile jobs by the
+# available memory so small machines do not run out of memory.
+# (Not meant to be run by hand; it is for DKMS.)
 #
-# 设计参考：morrownr 系列驱动仓库的 dkms-make.sh（GPL-2.0）做法。
+# Modelled on the dkms-make.sh in the morrownr driver repositories (GPL-2.0).
 
 SMEM=$(LC_ALL=C free | awk '/Mem:/ { print $2 }')
 sproc=$(nproc)

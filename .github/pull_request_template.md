@@ -1,32 +1,32 @@
-## 这个 PR 做了什么
+## What this PR does
 
-<!-- 一句话概述；如果修的是 issue，写 "Closes #123" -->
+<!-- One sentence; if it fixes an issue, write "Closes #123" -->
 
-## 为什么
+## Why
 
-<!-- 现象 / 根因 / 背景 -->
+<!-- Symptom / root cause / background -->
 
-## 怎么验证的
+## How it was tested
 
-- 内核版本 / 发行版：
-- 网卡 ID（`lsusb | grep 350b`）：
-- 命令与关键输出（dmesg 片段）：
+- Kernel version / distribution:
+- Adapter ID (`lsusb | grep 350b`):
+- Commands and key output (dmesg excerpt):
 
 ```
-（贴在这里）
+(paste here)
 ```
 
-- [ ] **已在实机 + 真卡上验证**
-- [ ] 未实机验证（说明原因，例如没有硬件 / 只改了文档）
+- [ ] **Tested on a real machine with the adapter**
+- [ ] Not tested on hardware (say why, e.g. no hardware / docs only)
 
-## 自检清单
+## Checklist
 
-- [ ] 每个新增文件都有 `SPDX-License-Identifier: GPL-2.0-only` 头
-- [ ] `make checkpatch` 无新增 ERROR / WARNING
-- [ ] 脚本改动用 `shellcheck` 自检过
-- [ ] 提交带 `Signed-off-by:`（`git commit -s`）
-- [ ] 使用 AI 工具时加了 `Assisted-by:` trailer（AI 不得代签 DCO）
-- [ ] 没有提交固件、抓包、密钥、凭据、内部文档（见 CONTRIBUTING.md §6）
-- [ ] 驱动行为变更附了 dmesg 证据
-- [ ] 文档/CHANGELOG 已同步（如果影响用户可见行为）
-- [ ] 改了 `dkms.conf` / `MODULE_VERSION` / README 版本号时，已跑 `python ci/version_check.py`
+- [ ] Every new file has an `SPDX-License-Identifier: GPL-2.0-only` header
+- [ ] `make checkpatch` adds no ERROR / WARNING
+- [ ] Script changes checked with `shellcheck`
+- [ ] Commits carry `Signed-off-by:` (`git commit -s`)
+- [ ] AI help marked with an `Assisted-by:` trailer (an AI never signs the DCO)
+- [ ] No firmware, captures, keys, credentials or personal data committed (see CONTRIBUTING.md)
+- [ ] Driver behaviour changes come with dmesg evidence
+- [ ] Docs / `CHANGELOG.md` `[Unreleased]` updated (if user-visible behaviour changes)
+- [ ] Ran `python ci/version_check.py` after changing `dkms.conf` / `MODULE_VERSION` / the README version

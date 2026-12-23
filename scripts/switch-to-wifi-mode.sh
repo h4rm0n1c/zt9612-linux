@@ -1,6 +1,7 @@
 #!/bin/bash
-# ZT9612U (ZTop / 兆通微 ACEV100) 无线网卡：从"驱动光盘模式"切到"网卡模式"
-# 机制已实测确认：与 Windows 上厂商 Auto_eject.exe 完全相同 —— 标准 SCSI 媒体弹出
+# ZT9612U (ZTOP ACEV100) Wi-Fi adapter: switch from driver-disc mode to Wi-Fi mode.
+# Tested: the mechanism is the same as the vendor's Auto_eject.exe on Windows,
+# a standard SCSI media eject:
 #   Windows: IOCTL_STORAGE_EJECT_MEDIA
 #   Linux  : STANDARD SCSI EJECT (eject / sg_start --eject / usb_modeswitch -K)
 set -e
@@ -17,14 +18,14 @@ for d in /dev/sr*; do
 done
 
 if [ -z "$found" ]; then
-    echo "没找到处于光驱模式的 350b:f179 设备（没插 / 已切换 / 被 usb-storage 占用）"
-    echo "当前 USB 中的 350b 设备："
+    echo "no 350b:f179 device in disc mode found (not plugged in, already switched, or held by usb-storage)"
+    echo "350b devices on USB now:"
     lsusb | grep -i '350b' || true
     exit 0
 fi
 
-echo "找到 $found，发送弹出命令把它切到网卡模式 ..."
+echo "found $found, sending eject to switch it to Wi-Fi mode ..."
 eject "$found" || usb_modeswitch -K -W -v 350b -p f179
 sleep 3
-echo "切换后应该是 ID 350b:9612："
+echo "after the switch the ID should be 350b:9612:"
 lsusb | grep -i '350b' || true

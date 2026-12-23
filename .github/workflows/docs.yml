@@ -1,40 +1,32 @@
 name: docs
 
-# 文档 / 版本漂移检查。
+# Documentation and version drift checks. All scripts are in ci/ and use only
+# the Python standard library:
+#   * ci/version_check.py: dkms.conf PACKAGE_VERSION, MODULE_VERSION() in
+#     driver/zt9612.c, the latest released CHANGELOG.md section and the
+#     version stated in README.md / INSTALL.md must agree.
+#   * ci/emoji_check.py: no emoji in docs or code (see AGENTS.md; use
+#     `> [!WARNING]` or plain words).
+#   * ci/markdown_check.py: no single `~` outside code. GitHub renders it as
+#     strikethrough ("3.7~4.7 and 7~13" gets struck through); write ranges
+#     with an en dash and approximations as "about 15 Mbit/s". Release notes
+#     are not in the repository; check a draft with
+#     `python ci/markdown_check.py <draft.md>`.
+#   * ci/link_check.py: relative links in the docs must point at files that
+#     exist. External links are only probed locally with `--external`.
+#   * ci/device_id_check.py: the driver's USB_DEVICE table must match
+#     supported-device-IDs and README.md, with no duplicate IDs.
+#   * ci/check_comments.py: block comments must be closed; a missing `*/`
+#     swallows the code after it and the compiler error points elsewhere. It
+#     reads driver/*.c as text and needs no kernel headers.
 #
-# 公开树上有什么、没有什么（决定了这个 job 怎么判）：
-#   * `ci/version_check.py` —— **公开文件**，随仓库发布（`ci/` 不在 .gitignore 里）
-#     ⇒ 版本一致性检查**无条件执行**：dkms.conf 的 PACKAGE_VERSION /
-#     driver/zt9612.c 的 MODULE_VERSION() / CHANGELOG.md 最新已发布小节 /
-#     README.md 的「当前版本·最新发布」，任何一处漂移都让 job 失败。
-#   * `ci/emoji_check.py` —— 同样是**公开文件**，无条件执行：文档与代码注释里出现 emoji
-#     即失败（仓库约定，见 docs/14 §2.4；告警改用 `> [!WARNING]` 或文字）。
-#   * `ci/markdown_check.py` —— 公开文件，无条件执行：代码之外的**单个 `~`** 会被 GitHub
-#     渲染成删除线（"3.7~4.7 与 7~13" 整段被划掉，已在 release 页上多次出现）⇒ 区间用 `–`，
-#     约数写「约 15 Mbit/s」。Release 正文不在仓库里，本地交付前用
-#     `python ci/markdown_check.py <.md 草稿>` 单独检查。
-#   * `ci/link_check.py` —— 公开文件，无条件执行：文档里的**相对链接**必须指向真实存在的
-#     文件（拆文档/改名最容易断）。外链会随网络抖动，只在本地用 `--external` 探测，不做门。
-#   * `ci/device_id_check.py` —— 公开文件，无条件执行：驱动 `USB_DEVICE` 表与
-#     `supported-device-IDs` / README 必须一致，且表里不得有重复 ID。
-#   * `ci/check_comments.py` —— 公开文件，无条件执行：块注释必须闭合。漏掉 `*/` 会把后面的
-#     代码整段吞进注释，编译报错却指向别处（r48 两次真实事故：`module_param` 被吞报
-#     `expected ')'`、`zt_band_2ghz` 被吞报 undeclared）。它只读 `driver/*.c` 文本，不需要内核头文件。
-#   * `tools/doc_lint.py` 与 `docs/` —— 本地保留目录（见 .gitignore 的「内部资料」一节），
-#     公开 CI 上**不存在** ⇒ 文档一致性检查只能**跳过**。跳过不是失败：公开仓库每次
-#     push 都变红没有意义。将来把 tools/ 与 docs/ 公开后，同一段判断会自动开始跑它们。
-#   * 结论：公开 CI 查得到 = 版本漂移 + 文档卫生（本 job）+ 编译（build.yml）；
-#     查不到 = 内部文档一致性（参数表 / 默认值 / CRLF / [Unreleased] / 行数引用），
-#     那要在本地完整工作区跑 `python tools/doc_lint.py`。
-#
-# 这些脚本都只用 Python 标准库（无第三方依赖），ubuntu-latest 自带的 python3 够用。
-# 本地在仓库根跑同样的命令即可复现：
+# Run the same commands from the repository root to reproduce:
 #   python ci/version_check.py -v
 #   python ci/emoji_check.py -v
 #   python ci/markdown_check.py -v
 #   python ci/link_check.py -v
 #   python ci/device_id_check.py -v
-#   python tools/doc_lint.py -v
+#   python ci/check_comments.py
 on:
   push:
     branches: [main]
@@ -51,64 +43,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 探测本地保留文件（tools/、docs/）
-        id: gate
-        run: |
-          if [ -f tools/doc_lint.py ]; then
-            echo "tools=yes" >> "$GITHUB_OUTPUT"
-          else
-            echo "tools=no" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -d docs ]; then
-            echo "docs=yes" >> "$GITHUB_OUTPUT"
-          else
-            echo "docs=no" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -f tools/doc_lint.py ] && [ -d docs ]; then
-            echo "::notice::tools/ 与 docs/ 都在树上：文档一致性检查将一并执行"
-          else
-            echo "::notice::本地保留文件（tools/、docs/）不在公开仓库：跳过文档一致性检查，版本一致性检查照常执行"
-          fi
-
-      - name: 版本一致性（ci/version_check.py，公开文件，无条件执行）
+      - name: Version consistency (ci/version_check.py)
         run: python3 ci/version_check.py -v
 
-      - name: emoji 检查（ci/emoji_check.py，公开文件，无条件执行）
+      - name: Emoji (ci/emoji_check.py)
         run: python3 ci/emoji_check.py -v
 
-      - name: markdown 渲染检查（ci/markdown_check.py，公开文件，无条件执行）
+      - name: Markdown rendering (ci/markdown_check.py)
         run: python3 ci/markdown_check.py -v
 
-      - name: 相对链接检查（ci/link_check.py，公开文件，无条件执行）
+      - name: Relative links (ci/link_check.py)
         run: python3 ci/link_check.py -v
 
-      - name: USB ID 一致性（ci/device_id_check.py，公开文件，无条件执行）
+      - name: USB ID consistency (ci/device_id_check.py)
         run: python3 ci/device_id_check.py -v
 
-      - name: C 注释结构（ci/check_comments.py，公开文件，无条件执行）
+      - name: C comment structure (ci/check_comments.py)
         run: python3 ci/check_comments.py
 
-      - name: 文档一致性（tools/doc_lint.py，仅本地完整树）
-        if: steps.gate.outputs.tools == 'yes' && steps.gate.outputs.docs == 'yes'
-        run: python3 tools/doc_lint.py -v
-
-      - name: 说明本轮查了什么 / 跳过了什么
+      - name: Summary
         if: always()
         run: |
           {
-            echo "## docs 检查"
+            echo "## docs checks"
             echo
-            echo "- 版本一致性（\`ci/version_check.py\`）：**已执行** —— dkms.conf / MODULE_VERSION / CHANGELOG 最新已发布 / README 最新发布 四处必须一致。"
-            echo "- emoji 检查（\`ci/emoji_check.py\`）：**已执行** —— 文档与代码注释里出现 emoji 即失败（告警请用 \`> [!WARNING]\` 或文字）。"
-            echo "- markdown 渲染检查（\`ci/markdown_check.py\`）：**已执行** —— 代码之外的单个 \`~\` 会被渲染成删除线，区间请用 \`–\`、约数写「约 N」。Release 正文不在仓库里，本地用同脚本单独检查。"
-            echo "- 相对链接检查（\`ci/link_check.py\`）：**已执行** —— 文档里的相对链接必须指向真实存在的文件（外链只在本地用 \`--external\` 探测）。"
-            echo "- USB ID 一致性（\`ci/device_id_check.py\`）：**已执行** —— 驱动 \`USB_DEVICE\` 表与 supported-device-IDs / README 必须一致，且不得有重复条目。"
-            echo "- C 注释结构（\`ci/check_comments.py\`）：**已执行** —— 块注释必须闭合；漏 \`*/\` 会把后面的代码吞进注释，编译报错却指向别处。"
-            if [ "${{ steps.gate.outputs.tools }}" = "yes" ] && [ "${{ steps.gate.outputs.docs }}" = "yes" ]; then
-              echo "- 文档一致性（\`tools/doc_lint.py\`）：**已执行**（CRLF / 表格 / 参数表 / 默认值 / [Unreleased] / 行数引用）。"
-            else
-              echo "- 文档一致性（\`tools/doc_lint.py\`）：**已跳过** —— \`tools/\` 与 \`docs/\` 是本地保留目录（见 .gitignore），公开 CI 树上不存在。"
-              echo "  - 公开 CI 查得到：版本漂移（本 job）、编译（build.yml）。"
-              echo "  - 公开 CI 查不到：内部文档的参数表 / 默认值 / CRLF / [Unreleased] / 行数引用 —— 本地完整工作区跑 \`python tools/doc_lint.py\`。"
-            fi
+            echo "- Version consistency (\`ci/version_check.py\`): dkms.conf / MODULE_VERSION / latest released CHANGELOG section / README and INSTALL versions must agree."
+            echo "- Emoji (\`ci/emoji_check.py\`): any emoji in docs or code fails (use \`> [!WARNING]\` or plain words)."
+            echo "- Markdown rendering (\`ci/markdown_check.py\`): a single \`~\` outside code renders as strikethrough; use \`–\` for ranges and \"about N\" for approximations."
+            echo "- Relative links (\`ci/link_check.py\`): relative links must point at files that exist (external links only with \`--external\`, locally)."
+            echo "- USB ID consistency (\`ci/device_id_check.py\`): the driver's \`USB_DEVICE\` table must match supported-device-IDs / README, no duplicates."
+            echo "- C comment structure (\`ci/check_comments.py\`): block comments must be closed."
           } >> "$GITHUB_STEP_SUMMARY"

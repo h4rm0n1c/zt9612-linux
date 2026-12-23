@@ -6,7 +6,7 @@ end_of_line = lf
 insert_final_newline = true
 trim_trailing_whitespace = true
 
-# 内核代码风格：制表符缩进，行宽 100 列以内（Documentation/process/coding-style.rst）
+# Kernel coding style: tab indent, lines up to 100 columns (Documentation/process/coding-style.rst)
 [*.{c,h}]
 indent_style = tab
 indent_size = 8

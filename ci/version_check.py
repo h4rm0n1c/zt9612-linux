@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
-"""版本一致性检查（版本号只有一个真值，任何一处漂移都要被抓住）。
+"""Version consistency check: there is one version, and any drift is caught.
 
-**公开副本**：本文件位于 `ci/`，不在 .gitignore 的排除范围内，会随公开仓库发布，
-因此公开 CI 上一定跑得到它。本地另有 `tools/version_check.py` —— 那只是一个转发入口
-（`import` 本文件后调 `main()`），逻辑以本文件为唯一实现，改这里即可，不会有两份逻辑漂移。
+Reads only tracked files: dkms.conf, driver/zt9612.c, CHANGELOG.md,
+README.md and INSTALL.md.
 
-**只读公开文件**：dkms.conf、driver/zt9612.c、CHANGELOG.md、README.md。
-本文件**不**引用 docs/、re/、tools/，也不含任何测试机信息 / 凭据，可以安全公开。
-`docs/` 相关的检查（内部文档的参数表、默认值、CRLF 等）在 `tools/doc_lint.py`，那是本地脚本。
+Usage:
+    python ci/version_check.py             # report problems only; exit 1 if any
+    python ci/version_check.py -v          # also print every version claim
+    python ci/version_check.py --root DIR  # repository root given by hand
 
-用法：
-    python ci/version_check.py             # 只报问题，有问题时退出码 1
-    python ci/version_check.py -v          # 额外打印每条版本声明
-    python ci/version_check.py --root DIR  # 手动指定仓库根
+Claims checked:
+  1. `PACKAGE_VERSION="x.y.z"` in `dkms.conf`, the reference (it decides
+     which version `dkms install zt9612/<version>` installs);
+  2. `MODULE_VERSION("x.y.z")` in `driver/zt9612.c`;
+  3. a version in the `driver/zt9612.c` header comment (`vX.Y.Z` or
+     "version X.Y.Z"), if there is one;
+  4. the latest released `CHANGELOG.md` section, `## [x.y.z] - date`
+     (`[Unreleased]` does not count);
+  5. version statements in `README.md` and `INSTALL.md`: "Version x.y.z",
+     "current version / latest release x.y.z" and DKMS package names
+     `zt9612/x.y.z`. The Chinese labels of the upstream project's docs
+     (当前版本, 最新发布, ...) are still accepted. A forward-looking version
+     ("in development", "next release" x.y.z) is only a note, not a failure.
 
-核对对象：
-  1. `dkms.conf` 的 `PACKAGE_VERSION="x.y.z"` —— 作为**基准**
-     （它决定 `dkms install zt9612/<版本>` 装的是哪个版本）；
-  2. `driver/zt9612.c` 的 `MODULE_VERSION("x.y.z")`；
-  3. `driver/zt9612.c` 文件头注释里若写了版本（`vX.Y.Z`），也算一条声明；
-  4. `CHANGELOG.md` 最新**已发布**小节 `## [x.y.z] - 日期`（`[Unreleased]` 不算）；
-  5. `README.md` 里"当前版本 / 最新发布"类声明 —— README 允许同时写
-     "最新发布 X / 开发中 vY"（前瞻版本），这种只当提示，不作硬约束。
+Repository root: the current directory if it holds dkms.conf or
+driver/zt9612.c (the checkout root in CI), otherwise the parent of `ci/`,
+so it also runs in an exported tree (`git archive HEAD | tar -x -C DIR`).
 
-仓库根定位：优先用当前工作目录（CI 里就是 checkout 根）；当该目录里既没有 dkms.conf
-也没有 driver/zt9612.c 时，回退到**本脚本父目录的上一级**（`ci/` 的上一级 = 仓库根）
-—— 这样"只有公开文件的树"（例如 `git archive HEAD | tar -x -C <临时目录>` 出来的树）
-里也能直接跑。
-
-只读脚本，不修改任何文件。退出码：0 = 全部一致；1 = 有不一致或缺少核对对象。
+Read-only. Exit status: 0 = all claims agree; 1 = a mismatch or a missing
+source of truth.
 """
 from __future__ import annotations
 
@@ -41,22 +41,41 @@ DKMS_CONF = "dkms.conf"
 DRIVER = os.path.join("driver", "zt9612.c")
 CHANGELOG = "CHANGELOG.md"
 README = "README.md"
+INSTALL = "INSTALL.md"
 
-# 版本号形态统一按 x.y.z（本仓库 0.x 里程碑版本都是三段）
+# Versions are x.y.z (all 0.x milestone versions here have three parts)
 VERSION_RE = re.compile(r"v?(\d+\.\d+\.\d+)")
-# README 里算硬约束的措辞
-README_HARD = ("当前版本", "当前发布", "最新发布", "最新版本", "发布版本")
-# 前瞻版本（下一里程碑），只提示不阻塞
-README_SOFT = ("开发中", "下一里程碑", "下一个里程碑", "计划发布")
-# 文件头注释里的版本（vX.Y.Z，或"版本 X.Y.Z"）
-HEAD_VERSION_RE = re.compile(r"(?:版本|version|Version)[^\n]{0,12}?v?(\d+\.\d+\.\d+)|v(\d+\.\d+\.\d+)")
+# Statements in README.md / INSTALL.md that must match: (label, regex with
+# the version in group 1). Kept tight so that kernel versions and the like
+# are not mistaken for the driver version.
+DOC_HARD = (
+    ("Version x.y.z",
+     re.compile(r"(?:^|[.!?|:]\s*|\*\*)Version\s+v?(\d+\.\d+\.\d+)")),
+    ("current / latest / released version",
+     re.compile(r"\b(?:current|latest|released)\s+(?:version|release)\b[^\d\n]{0,12}?v?(\d+\.\d+\.\d+)",
+                re.IGNORECASE)),
+    ("DKMS package zt9612/x.y.z",
+     re.compile(r"\bzt9612/v?(\d+\.\d+\.\d+)")),
+)
+# Forward-looking versions (next milestone): a note, not a failure
+DOC_SOFT = (
+    ("in development / next release",
+     re.compile(r"\b(?:in development|next release|next milestone|planned release)\b[^\d\n]{0,12}?v?(\d+\.\d+\.\d+)",
+                re.IGNORECASE)),
+)
+# Chinese labels from the upstream project's docs (and its CHANGELOG
+# history); the version may follow anywhere later on the line, as before.
+DOC_HARD_ZH = ("当前版本", "当前发布", "最新发布", "最新版本", "发布版本")
+DOC_SOFT_ZH = ("开发中", "下一里程碑", "下一个里程碑", "计划发布")
+# Version in the driver's header comment (vX.Y.Z, or "version X.Y.Z")
+HEAD_VERSION_RE = re.compile(r"(?:[Vv]ersion)[^\n]{0,12}?v?(\d+\.\d+\.\d+)|v(\d+\.\d+\.\d+)")
 
 problems: list[str] = []
 notes: list[str] = []
 
 
 class Claim:
-    """一条版本声明：哪个文件、第几行、什么措辞、写了哪个版本。"""
+    """One version claim: file, line, wording, version."""
 
     __slots__ = ("value", "path", "lineno", "label")
 
@@ -80,7 +99,7 @@ def read_lines(path: str) -> list[str]:
 
 
 def find_root() -> str:
-    """仓库根：当前工作目录优先，认不出仓库再回退到脚本父目录的上一级（ci/ → 仓库根）。"""
+    """Repository root: the current directory if it looks like one, else the parent of ci/."""
     cwd = os.getcwd()
     if os.path.isfile(os.path.join(cwd, DKMS_CONF)) or os.path.isfile(os.path.join(cwd, DRIVER)):
         return cwd
@@ -90,27 +109,27 @@ def find_root() -> str:
 def collect_dkms(root: str) -> Claim | None:
     path = os.path.join(root, DKMS_CONF)
     if not os.path.isfile(path):
-        problems.append(f"[版本] {DKMS_CONF}: 文件不存在，无法核对 `PACKAGE_VERSION`")
+        problems.append(f"[version] {DKMS_CONF}: missing, cannot check `PACKAGE_VERSION`")
         return None
     for lineno, line in enumerate(read_lines(path), 1):
         match = re.search(r"^\s*PACKAGE_VERSION\s*=\s*[\"']?" + VERSION_RE.pattern, line)
         if match:
             return Claim(match.group(1), path, lineno, "`PACKAGE_VERSION`")
-    problems.append(f"[版本] {DKMS_CONF}: 找不到 `PACKAGE_VERSION=\"x.y.z\"`（版本基准缺失）")
+    problems.append(f"[version] {DKMS_CONF}: no `PACKAGE_VERSION=\"x.y.z\"` (the reference version is missing)")
     return None
 
 
 def collect_driver(root: str, claims: list[Claim]) -> None:
     path = os.path.join(root, DRIVER)
     if not os.path.isfile(path):
-        problems.append(f"[版本] {rel(root, path)}: 文件不存在，无法核对 `MODULE_VERSION()`")
+        problems.append(f"[version] {rel(root, path)}: missing, cannot check `MODULE_VERSION()`")
         return
     lines = read_lines(path)
     for lineno, line in enumerate(lines, 1):
         match = re.search(r"MODULE_VERSION\s*\(\s*[\"']" + VERSION_RE.pattern, line)
         if match:
             claims.append(Claim(match.group(1), path, lineno, "`MODULE_VERSION()`"))
-    # 文件头注释（第一个 */ 之前）里若写了版本，同样当声明
+    # a version in the header comment (up to the first */) is a claim too
     head: list[str] = []
     for line in lines:
         head.append(line)
@@ -121,34 +140,42 @@ def collect_driver(root: str, claims: list[Claim]) -> None:
     if match:
         value = match.group(1) or match.group(2)
         lineno = head_text[: match.start()].count("\n") + 1
-        claims.append(Claim(value, path, lineno, "文件头注释版本"))
+        claims.append(Claim(value, path, lineno, "header comment version"))
     else:
-        notes.append(f"[版本·提示] {rel(root, path)} 文件头注释没写版本（跳过该项）")
+        notes.append(f"[version note] {rel(root, path)}: no version in the header comment (skipped)")
 
 
 def collect_changelog(root: str) -> Claim | None:
     path = os.path.join(root, CHANGELOG)
     if not os.path.isfile(path):
-        problems.append(f"[版本] {CHANGELOG}: 文件不存在，无法核对最新已发布小节")
+        problems.append(f"[version] {CHANGELOG}: missing, cannot check the latest released section")
         return None
     for lineno, line in enumerate(read_lines(path), 1):
-        # `## [Unreleased]` 与 `## [x.y.z] - 日期`；只认后者，第一条即最新已发布
+        # `## [Unreleased]` and `## [x.y.z] - date`: only the latter; the first is the latest release
         match = re.match(r"##\s*\[(\d+\.\d+\.\d+)\]\s*-\s*\S+", line)
         if match:
-            return Claim(match.group(1), path, lineno, "最新已发布小节")
-    problems.append(f"[版本] {CHANGELOG}: 找不到最新已发布小节 `## [x.y.z] - 日期`")
+            return Claim(match.group(1), path, lineno, "latest released section")
+    problems.append(f"[version] {CHANGELOG}: no released section `## [x.y.z] - date`")
     return None
 
 
-def collect_readme(root: str, claims: list[Claim]) -> None:
-    path = os.path.join(root, README)
+def scan_doc(root: str, name: str, claims: list[Claim], required: bool) -> None:
+    path = os.path.join(root, name)
     if not os.path.isfile(path):
-        problems.append(f"[版本] {README}: 文件不存在，无法核对版本声明")
+        if required:
+            problems.append(f"[version] {name}: missing, cannot check its version statements")
+        else:
+            notes.append(f"[version note] {name}: missing (skipped)")
         return
     hard: dict[tuple[int, str], Claim] = {}
     soft: dict[tuple[int, str], Claim] = {}
     for lineno, line in enumerate(read_lines(path), 1):
-        for bucket, words, label in ((hard, README_HARD, "「{w}」声明"), (soft, README_SOFT, "「{w}」")):
+        for bucket, patterns in ((hard, DOC_HARD), (soft, DOC_SOFT)):
+            for label, pattern in patterns:
+                for match in pattern.finditer(line):
+                    bucket.setdefault((lineno, match.group(1)),
+                                      Claim(match.group(1), path, lineno, f"\"{label}\""))
+        for bucket, words in ((hard, DOC_HARD_ZH), (soft, DOC_SOFT_ZH)):
             for word in words:
                 pos = line.find(word)
                 if pos < 0:
@@ -156,12 +183,13 @@ def collect_readme(root: str, claims: list[Claim]) -> None:
                 match = VERSION_RE.search(line, pos + len(word))
                 if match:
                     bucket.setdefault((lineno, match.group(1)),
-                                      Claim(match.group(1), path, lineno, label.format(w=word)))
+                                      Claim(match.group(1), path, lineno, f"\"{word}\""))
     claims.extend(hard.values())
     for item in soft.values():
-        notes.append(f"[版本·提示] {item.where(root)} {item.label} 写了 {item.value}（前瞻版本，不作硬约束）")
+        notes.append(f"[version note] {item.where(root)} {item.label} says {item.value} "
+                     f"(forward-looking, not enforced)")
     if not hard:
-        notes.append(f"[版本·提示] {README} 里没找到「当前版本 / 最新发布」类声明（跳过该项）")
+        notes.append(f"[version note] {name}: no version statement found (skipped)")
 
 
 def main() -> int:
@@ -174,9 +202,10 @@ def main() -> int:
     changelog = collect_changelog(root)
     if changelog:
         claims.append(changelog)
-    collect_readme(root, claims)
+    scan_doc(root, README, claims, required=True)
+    scan_doc(root, INSTALL, claims, required=False)
 
-    # 基准：dkms.conf 的 PACKAGE_VERSION（没有它才退而求其次取多数票）
+    # reference: PACKAGE_VERSION in dkms.conf (majority vote only without it)
     base = dkms
     if base is None and claims:
         votes: dict[str, int] = {}
@@ -188,24 +217,24 @@ def main() -> int:
     for item in claims:
         if base is not None and item is not base and item.value != base.value:
             problems.append(
-                f"[版本] {item.where(root)} {item.label} 写 {item.value}，"
-                f"与基准 {base.where(root)} {base.label} 的 {base.value} 不一致")
+                f"[version] {item.where(root)} {item.label} says {item.value}, "
+                f"but the reference {base.where(root)} {base.label} is {base.value}")
 
     out = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
     if problems:
-        print(f"发现 {len(problems)} 个问题：", file=out)
+        print(f"{len(problems)} problem(s):", file=out)
         for item in problems:
             print("  " + item, file=out)
     else:
         value = base.value if base else "?"
-        sources = "、".join(item.where(root) for item in claims)
-        print(f"OK：版本一致（{value}），{len(claims)} 处声明全部相同：{sources}", file=out)
+        sources = ", ".join(item.where(root) for item in claims)
+        print(f"OK: version {value} agrees in all {len(claims)} claims: {sources}", file=out)
     if verbose:
-        print(f"\n核对到的版本声明 {len(claims)} 处：", file=out)
+        print(f"\n{len(claims)} version claim(s):", file=out)
         for item in claims:
-            print(f"  · {item.where(root)} {item.label} = {item.value}", file=out)
+            print(f"  - {item.where(root)} {item.label} = {item.value}", file=out)
         if notes:
-            print(f"\n提示 {len(notes)} 条：", file=out)
+            print(f"\n{len(notes)} note(s):", file=out)
             for item in notes:
                 print("  " + item, file=out)
     out.flush()

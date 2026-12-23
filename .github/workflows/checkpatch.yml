@@ -1,7 +1,7 @@
 name: checkpatch
 
-# 内核代码风格检查。ERROR 阻塞合并；WARNING / CHECK 只提示 ——
-# 存量代码里还有历史告警，新增代码不应引入新告警（见 CONTRIBUTING.md）。
+# Kernel coding style check. ERROR blocks a merge; WARNING / CHECK are
+# informational, but new code must not add any (see CONTRIBUTING.md).
 on:
   push:
     branches: [main]
@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 下载 checkpatch.pl（无内核树模式）
+      - name: Download checkpatch.pl (no-tree mode)
         run: |
           curl -fsSLO https://raw.githubusercontent.com/torvalds/linux/master/scripts/checkpatch.pl
           curl -fsSL -o spelling.txt \
@@ -25,15 +25,15 @@ jobs:
           chmod +x checkpatch.pl
           perl checkpatch.pl --version || true
 
-      - name: 对驱动源码运行 checkpatch
+      - name: Run checkpatch on the driver source
         run: |
           perl checkpatch.pl -f --no-tree --strict --max-line-length=100 \
             driver/zt9612.c 2>&1 | tee checkpatch.log
 
-      - name: 汇总（仅 ERROR 阻塞）
+      - name: Summary (only ERROR blocks)
         run: |
           if grep -q 'ERROR:' checkpatch.log; then
-            echo "::error::checkpatch 报出 ERROR，请修复后重试"
+            echo "::error::checkpatch reported ERROR; fix it and push again"
             exit 1
           fi
-          echo "checkpatch 无 ERROR（WARNING/CHECK 见上方日志）"
+          echo "checkpatch: no ERROR (WARNING/CHECK in the log above)"

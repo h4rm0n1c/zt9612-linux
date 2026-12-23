@@ -1,53 +1,58 @@
 ZT9612U / ACEV100 USB Wi-Fi adapter - USB IDs
 =============================================
 
-驱动匹配表（driver/zt9612.c 的 zt_id_table）:
+Driver match table (zt_id_table in driver/zt9612.c):
 
-  /* 网卡模式：本驱动的工作模式 */
+  /* Wi-Fi mode: the mode this driver works in */
   { USB_DEVICE(0x350B, 0x9612) },
 
-厂商: ZTOP / 山东兆通微电子（Zhaotong Micro），模组 ZT9612U V1.0
-平台: ACEV100（自研 Wi-Fi 6 2T2R SoC）
-FCC ID: 2BOBE-ZT9612UV10
+Vendor:   ZTOP (Shandong Zhaotong Microelectronics), module ZT9612U V1.0
+Platform: ACEV100 (in-house Wi-Fi 6 2T2R SoC)
+FCC ID:   2BOBE-ZT9612UV10
 
 
-设备会以两种身份出现
---------------------
+The adapter shows up as two devices
+-----------------------------------
 
-1) 驱动光盘模式（出厂默认）
-   350b:f179   USB 大容量存储 / CD-ROM，卷标 "Wi-Fi6 Adapter"，内含 auto_load.exe
-   本驱动**不匹配**这个 ID；需要先切模式：
+1) Driver-disc mode (factory default)
+   350b:f179   USB mass storage / CD-ROM, label "Wi-Fi6 Adapter", holds auto_load.exe
+   The driver does not match this ID; switch the mode first:
 
      sudo eject /dev/sr0
      sudo sg_start --eject /dev/sr0
      sudo usb_modeswitch -K -W -v 350b -p f179
 
-   自动切换（推荐）：sudo ./scripts/setup-mode-switch.sh
-   原理：标准 SCSI 媒体弹出（START_STOP_UNIT + LoEj=1），与 Windows 侧厂商
-   工具的 IOCTL_STORAGE_EJECT_MEDIA 等价 —— 不是厂商私有 SCSI 命令。
+   Automatic (recommended): sudo ./scripts/setup-mode-switch.sh
+   (installs the firmware from the disc, then switches)
+   How it works: a standard SCSI media eject (START_STOP_UNIT with LoEj=1),
+   the same as the vendor's Windows tool (IOCTL_STORAGE_EJECT_MEDIA); not a
+   vendor-specific SCSI command.
 
-2) 网卡模式（切换后）
-   350b:9612   bcdDevice 0x0200，iProduct "802.11ax 2x2 WLAN Adapter"
-   接口: 1 个，class FF/FF/FF（厂商自定义），5 个 512 字节批量端点
-         EP4-IN(0x84) 设备->主机，EP8-OUT(0x08) 主机->设备
-   序列号: 每张卡不同（形如 XXXXXXXXXXXX，本仓库不记录真实值）
+2) Wi-Fi mode (after the switch)
+   350b:9612   bcdDevice 0x0200, iProduct "802.11ax 2x2 WLAN Adapter"
+   Interface: one, class FF/FF/FF (vendor-specific), five 512-byte bulk endpoints
+              EP4-IN (0x84) device to host, EP8-OUT (0x08) host to device
+   Serial number: unique per adapter (like XXXXXXXXXXXX; real values are not
+                  recorded in this repository)
 
-   注意：切换后 ROM 只留出**秒级**窗口接受固件下载，所以要"插上就切、切完就加载"。
-
-
-怎么确认你手上是同一块卡
-------------------------
-
-  Linux : lsusb | grep -i 350b
-          lsusb -v -d 350b:9612        # 看 iProduct / bcdDevice / 端点
-  Windows: 设备管理器 -> 属性 -> 详细信息 -> 硬件 ID
-           USB\VID_350B&PID_F179   (光盘模式)
-           USB\VID_350B&PID_9612   (网卡模式)
-
-如果 VID/PID 不同（例如同厂 350b:9101 / 9611），那是别的型号，本驱动不适用。
+   Note: after the switch the ROM accepts the firmware download for a few
+   seconds only, so switch and load the driver straight away.
 
 
-同厂其它已知 ID（本驱动不支持，仅供参考）
------------------------------------------
-  350b:9101   老款 802.11n 网卡
-  350b:9611   同系列，对应 zt9611_fw.bin
+How to check that you have the same adapter
+-------------------------------------------
+
+  Linux  : lsusb | grep -i 350b
+           lsusb -v -d 350b:9612        # iProduct / bcdDevice / endpoints
+  Windows: Device Manager -> Properties -> Details -> Hardware IDs
+           USB\VID_350B&PID_F179   (disc mode)
+           USB\VID_350B&PID_9612   (Wi-Fi mode)
+
+A different VID/PID (for example 350b:9101 / 9611 from the same vendor) is
+a different model; this driver does not support it.
+
+
+Other known IDs from the same vendor (not supported, for reference only)
+------------------------------------------------------------------------
+  350b:9101   older 802.11n adapter
+  350b:9611   same family, uses zt9611_fw.bin
