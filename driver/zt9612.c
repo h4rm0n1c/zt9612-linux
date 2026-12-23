@@ -171,7 +171,7 @@ struct zt_dev {
 	struct work_struct	tx_work;
 	struct ieee80211_txq	*txq_pend[ZT_MAX_PEND_TXQ];
 	int			txq_n;
-	spinlock_t		txq_lock;
+	spinlock_t		txq_lock;	/* txq_pend, txq_n */
 	/* TX metadata of the frame being built (FUN_140008ec8 sw_txhdr) */
 	const struct zt_txmeta	*tx_meta;
 
@@ -193,7 +193,7 @@ struct zt_dev {
 
 	/* BA sessions started from TX status (none_tx_status), out of irq */
 	struct work_struct	ba_work;
-	spinlock_t		ba_lock;
+	spinlock_t		ba_lock;	/* ba_q, ba_n */
 	int			ba_n;
 	struct { u8 a1[ETH_ALEN], a2[ETH_ALEN], tid; } ba_q[8];
 
@@ -206,7 +206,7 @@ struct zt_dev {
 
 	/* set_tim may be atomic; the vendor sends MM 0x42 non-blocking */
 	struct work_struct	tim_work;
-	spinlock_t		tim_lock;
+	spinlock_t		tim_lock;	/* tim_q ring */
 	struct zt_tim_req	tim_q[16];
 	u8			tim_head, tim_tail;
 
@@ -223,10 +223,12 @@ struct zt_dev {
 	unsigned long		txq_wakes;
 	u32			txe_xfers, txe_units, txe_multi, txe_err;
 	u32			ackrep_cnt, bcn_cnt, bcnloss_cnt, rx_multi;
-	u32			rx_v_drop[4];	/* fcs, decr_err, protected-but-clear, bad decr_type */
+	/* fcs, decr_err, protected-but-clear, bad decr_type */
+	u32			rx_v_drop[4];
 	u32			rx_bcn_ours;	/* beacons from 02:00:00:00:* */
 	unsigned long		rx_beacons, rx_probe_resp;
-	unsigned long		rx_type_cnt[5];	/* WLAN type 0x0000, 0x0004, 0x0100, 0x0300, other */
+	/* WLAN type 0x0000, 0x0004, 0x0100, 0x0300, other */
+	unsigned long		rx_type_cnt[5];
 	u16			last_other_type;
 	u32			ipc_hist[2048];	/* per message id (task << 8 | index) */
 };
@@ -285,9 +287,10 @@ static int zt_scan_setup(struct zt_dev *z);
 #define ZT_RX_FILTER_FIXED						\
 	(NXMAC_ACCEPT_QOS_NULL | NXMAC_ACCEPT_Q_DATA | NXMAC_ACCEPT_DATA |	\
 	 NXMAC_ACCEPT_OTHER_MGMT | NXMAC_ACCEPT_MY_UNICAST |		\
-	 NXMAC_ACCEPT_BROADCAST | NXMAC_ACCEPT_BEACON | NXMAC_ACCEPT_PROBE_RESP)	/* 0x15008688 */
+	 NXMAC_ACCEPT_BROADCAST | NXMAC_ACCEPT_BEACON | NXMAC_ACCEPT_PROBE_RESP) /* 0x15008688 */
 /* no FIF_FCSFAIL/PLCPFAIL: ACCEPT_ERROR_FRAMES (bit 5) hits a fatal fw assert
- * in the single-buffer upload path (0x610d7b60) -- the 0x7ffffffc crash */
+ * in the single-buffer upload path (0x610d7b60) -- the 0x7ffffffc crash
+ */
 #define ZT_SUPPORTED_FILTERS						\
 	(FIF_ALLMULTI | FIF_BCN_PRBRESP_PROMISC |			\
 	 FIF_CONTROL | FIF_OTHER_BSS | FIF_PSPOLL | FIF_PROBE_REQ)
@@ -308,7 +311,8 @@ static u32 zt_rx_filter(unsigned int fif)
 		f |= NXMAC_ACCEPT_OTHER_BSSID;
 	/* control frames are almost all addressed to others: they also need
 	 * ACCEPT_UNICAST (bit 6) and, for unsolicited BA, ACCEPT_NOT_EXPECTED_BA
-	 * (bit 12) -- both in the fw's own monitor filter 0x7fffffde */
+	 * (bit 12) -- both in the fw's own monitor filter 0x7fffffde
+	 */
 	if (fif & FIF_CONTROL)
 		f |= NXMAC_ACCEPT_CONTROL | BIT(6) | BIT(12);
 	if (fif & FIF_PSPOLL)
@@ -316,7 +320,8 @@ static u32 zt_rx_filter(unsigned int fif)
 	if (fif & FIF_PROBE_REQ)
 		f |= NXMAC_ACCEPT_PROBE_REQ | NXMAC_ACCEPT_ALL_BEACON;
 	/* Windows adds BA when the hw advertises AMPDU_AGGREGATION, which the
-	 * vendor driver always does; the vendor capture (0x15028688/698) has it. */
+	 * vendor driver always does; the vendor capture (0x15028688/698) has it.
+	 */
 	f |= NXMAC_ACCEPT_BA;
 	return f;
 }
@@ -645,7 +650,7 @@ static int zt_run_init(struct zt_dev *z)
 	if (!zt_cmd(z, 0x0100, &zero, 1, 0x0101, 3000, resp, &rlen) && rlen >= 7) {
 		/* 0x0101 parameters: { u8 status; u8 mac[6]; } (plen 7) */
 		dev_dbg(&z->intf->dev, "fw 0x0101: status=%u mac=%pM\n",
-			 resp[0], resp + 1);
+			resp[0], resp + 1);
 		memcpy(z->mac, resp + 1, 6);
 		dev_info(&z->intf->dev, "MAC = %pM\n", z->mac);
 	} else {
@@ -727,7 +732,7 @@ static int zt_write_blocks(struct zt_dev *z, u32 addr, const u8 *data, u32 len)
 		}
 	}
 	dev_dbg(&z->intf->dev, "wrote addr=%#010x len=%u (%u blocks) cs=%#06x\n",
-		 addr, len, nblk, cs);
+		addr, len, nblk, cs);
 	return 0;
 }
 
@@ -749,7 +754,7 @@ static int zt_boot(struct zt_dev *z)
 	}
 	count = fw->data[8];
 	dev_dbg(&z->intf->dev, "firmware: pid=%#06x sections=%u size=%zu\n",
-		 get_unaligned_le32(fw->data + 4), count, fw->size);
+		get_unaligned_le32(fw->data + 4), count, fw->size);
 	if (count > 6 || fw->size < 9 + count * 19) {
 		ret = -EINVAL;
 		goto out;
@@ -861,7 +866,8 @@ static int zt_send_filter(struct zt_dev *z)	/* call with z->lock held */
  */
 struct zt_txmeta {
 	u8 valid;
-	u8 vif, sta, qn;	/* desc +0x08, +0x09, +0x0a low nibble; qn[7:4] beacon queue override */
+	/* desc +0x08, +0x09, +0x0a low nibble; qn[7:4] beacon queue override */
+	u8 vif, sta, qn;
 	u8 fl;			/* sw+0x1f: b0 hw_key, b1 AMPDU, b3 NO_ACK, b6 no-CCK 2.4 */
 	u8 icv, hid, tid;
 	u32 w18;		/* desc +0x18: 0x003f0000 or PAID/GID << 16 */
@@ -931,13 +937,19 @@ static u8 zt_v_class(const u8 *f, u16 flen, bool sw_iv_present)
 		pair = ki & BIT(3);
 		data = get_unaligned_be16(l3 + 97) != 0;
 		if (pair) {
-			if (ack && !mic) return 6;
-			if (!ack && mic && data) return 7;
-			if (ack && mic && data) return 8;
-			if (!ack && mic && !data) return 9;
+			if (ack && !mic)
+				return 6;
+			if (!ack && mic && data)
+				return 7;
+			if (ack && mic && data)
+				return 8;
+			if (!ack && mic && !data)
+				return 9;
 		} else {
-			if (ack && mic && data) return 10;
-			if (!ack && mic && !data) return 11;
+			if (ack && mic && data)
+				return 10;
+			if (!ack && mic && !data)
+				return 11;
 		}
 		return 0x17;
 	}
@@ -955,7 +967,10 @@ static u8 zt_v_class(const u8 *f, u16 flen, bool sw_iv_present)
 				const u8 *o = l4 + 8 + 240, *e = l4 + m;	/* FUN_140008a64 */
 
 				while (o + 2 <= e && o[0] != 255) {
-					if (o[0] == 0) { o++; continue; }
+					if (o[0] == 0) {
+						o++;
+						continue;
+					}
 					if (o[0] == 53 && o[1] >= 1 && o + 3 <= e)
 						return o[2] >= 1 && o[2] <= 4 ? o[2] : 0x12;
 					o += 2 + o[1];
@@ -969,8 +984,10 @@ static u8 zt_v_class(const u8 *f, u16 flen, bool sw_iv_present)
 			return tot - ihl - thl > 0 ? 0x13 : 0x14;
 		}
 		if (l3[9] == IPPROTO_ICMP) {
-			if (l4[0] == 8) return 0x15;
-			if (l4[0] == 0) return 0x16;
+			if (l4[0] == 8)
+				return 0x15;
+			if (l4[0] == 0)
+				return 0x16;
 		}
 	}
 	return 0x17;
@@ -1175,9 +1192,9 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 			z->rx_beacons++;
 			if (!memcmp(payload + 10, oui, 4))
 				z->rx_bcn_ours++;
-		}
-		else if ((fc & 0x00fc) == 0x0050)
+		} else if ((fc & 0x00fc) == 0x0050) {
 			z->rx_probe_resp++;
+		}
 	}
 
 	st = IEEE80211_SKB_RXCB(skb);
@@ -1249,7 +1266,7 @@ v_done:
 	if (READ_ONCE(z->desc_dump)) {
 		z->desc_dump--;
 		dev_dbg(&z->intf->dev, "rxd t%u fc %04x len %d sa %pM a1 %pM\n", type,
-			 get_unaligned_le16(payload), flen, payload + 10, payload + 4);
+			get_unaligned_le16(payload), flen, payload + 10, payload + 4);
 		print_hex_dump(KERN_INFO, "rxd ", DUMP_PREFIX_OFFSET, 16, 1, d, 48, false);
 	}
 #endif
@@ -1314,7 +1331,8 @@ v_done:
 	chan = freq ? ieee80211_get_channel(z->hw->wiphy, freq) : NULL;
 	if (!chan) {
 		/* a frequency outside the registered bands: use the scan channel,
-		 * or mac80211 drops the frame for want of a channel */
+		 * or mac80211 drops the frame for want of a channel
+		 */
 		freq = READ_ONCE(z->scan_freq);
 		if (!freq)
 			freq = 2412;
@@ -1347,22 +1365,20 @@ static void zt_rx_complete(struct urb *urb)
 		{	/* diag: bytes past the first unit (hlen + 8)? */
 			u16 h0 = get_unaligned_le16(rxb + 4);
 
-			if (len > h0 + 8 + 4) {
+			if (len > h0 + 8 + 4)
 				z->rx_multi++;
-			}
 		}
 
 		/* RX frame type statistics */
-		if (ftype == 0x0000)
+		if (ftype == 0x0000) {
 			z->rx_type_cnt[0]++;
-		else if (ftype == 0x0004)
+		} else if (ftype == 0x0004) {
 			z->rx_type_cnt[1]++;
-		else if (ftype == 0x0100)
+		} else if (ftype == 0x0100) {
 			z->rx_type_cnt[2]++;
-		else if (ftype == 0x0300) {
+		} else if (ftype == 0x0300) {
 			z->rx_type_cnt[3]++;
-		}
-		else {
+		} else {
 			z->rx_type_cnt[4]++;
 			z->last_other_type = ftype;
 		}
@@ -1417,16 +1433,14 @@ static void zt_rx_complete(struct urb *urb)
 			zt_rx_inject(z, rxb, len);
 	}
 resubmit:
-	if (READ_ONCE(z->rx_running) && !usb_submit_urb(urb, GFP_ATOMIC)) {
+	if (READ_ONCE(z->rx_running) && !usb_submit_urb(urb, GFP_ATOMIC))
 		return;
-	} else {
-		/*
-		 * Wake the waiter when RX is being stopped too, not only on
-		 * disconnect, or zt_rx_stop() waits its full 2 s on idle URBs.
-		 */
-		if (atomic_dec_and_test(&z->rx_pending))
-			complete(&z->rx_done);
-	}
+	/*
+	 * Wake the waiter when RX is being stopped too, not only on
+	 * disconnect, or zt_rx_stop() waits its full 2 s on idle URBs.
+	 */
+	if (atomic_dec_and_test(&z->rx_pending))
+		complete(&z->rx_done);
 }
 
 /*
@@ -1621,7 +1635,7 @@ static ssize_t zt_dbg_filter_write(struct file *f, const char __user *ubuf, size
 	ret = READ_ONCE(z->alive) ? zt_send_filter(z) : 0;
 	mutex_unlock(&z->lock);
 	dev_dbg(&z->intf->dev, "rx filter -> %#010x (or %#010x)%s\n", z->rx_filter, v,
-		 ret ? " no CFM" : "");
+		ret ? " no CFM" : "");
 	return ret ? ret : count;
 }
 
@@ -1680,7 +1694,7 @@ static ssize_t zt_dbg_vmsg_write(struct file *f, const char __user *ub, size_t n
 	ret = zt_cmd_fifo_resp(z, id, body, len, (id & 1) ? -1 : (int)id + 1, 1000, resp, &rl);
 	mutex_unlock(&z->lock);
 	dev_dbg(&z->intf->dev, "dbg vmsg %#06x %*phN -> %d cfm %*phN\n", id, len, body, ret,
-		 min_t(int, rl, 32), resp);
+		min_t(int, rl, 32), resp);
 	return n;
 }
 
@@ -1740,7 +1754,7 @@ static ssize_t zt_read(struct file *file, char __user *buf, size_t count, loff_t
 	}
 
 	if (count < flen)
-		return -EINVAL;			/* header left in place: retry with a larger buffer */
+		return -EINVAL;	/* header left in place: retry with a larger buffer */
 	if (kfifo_out(&z->rx_fifo, hdr, 2) != 2)
 		return -EIO;
 	if (kfifo_to_user(&z->rx_fifo, buf, flen, &copied))
@@ -1880,7 +1894,8 @@ static void zt_dbg_init(struct zt_dev *z)
 
 /* ================================================================== mac80211
  *
- * wiphy, bands and the mac80211 interface. */
+ * wiphy, bands and the mac80211 interface.
+ */
 static struct ieee80211_channel zt_ch_2ghz[] = {
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1,  .max_power = 20 },
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2,  .max_power = 20 },
@@ -1899,7 +1914,8 @@ static struct ieee80211_channel zt_ch_2ghz[] = {
 };
 
 /* rwnx_ratetable, as the vendor driver's .data 0x1400ecdd0: 12 rates, short
- * preamble on 2/5.5/11, hw_value = rate index; 5 GHz uses the OFDM tail. */
+ * preamble on 2/5.5/11, hw_value = rate index; 5 GHz uses the OFDM tail.
+ */
 static struct ieee80211_rate zt_rates_2ghz[] = {
 	{ .bitrate = 10,  .hw_value = 0 },
 	{ .bitrate = 20,  .hw_value = 1, .flags = IEEE80211_RATE_SHORT_PREAMBLE },
@@ -2148,7 +2164,8 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 }
 
 /* nl80211 iftype -> firmware VIF type, as the vendor ztop add_if
- * (usbwifi_ndis650.sys FUN_14001ed2c): IBSS 1, AP 2, MESH 3, MONITOR 4, else STA 0. */
+ * (usbwifi_ndis650.sys FUN_14001ed2c): IBSS 1, AP 2, MESH 3, MONITOR 4, else STA 0.
+ */
 struct zt_vif {
 	u8 vif_idx;
 	u8 txpower_idx, txpower;	/* MM 0x2c CFM, vendor vif+0x362/0x363 */
@@ -2311,7 +2328,9 @@ static void zt_v_rrm_stat(struct zt_dev *z, const u8 *p, int len)
 static bool zt_v_rate_info(u16 rc, struct rate_info *ri)
 {
 	static const u16 leg[12] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
-	static const u8 bw[4] = { RATE_INFO_BW_20, RATE_INFO_BW_40, RATE_INFO_BW_80, RATE_INFO_BW_160 };
+	static const u8 bw[4] = {
+		RATE_INFO_BW_20, RATE_INFO_BW_40, RATE_INFO_BW_80, RATE_INFO_BW_160
+	};
 	u8 fmt = (rc >> 11) & 7, gi = (rc >> 9) & 3;
 
 	memset(ri, 0, sizeof(*ri));
@@ -2384,7 +2403,7 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 	int ret = 0;
 
 	dev_dbg(&z->intf->dev, "mac80211: add_interface type=%d addr=%pM\n",
-		 vif->type, vif->addr);
+		vif->type, vif->addr);
 	if (vif->type == NL80211_IFTYPE_STATION)
 		vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER;
 	if (!READ_ONCE(z->alive))
@@ -2692,7 +2711,6 @@ static int zt_v_tx_skb(struct zt_dev *z, struct sk_buff *skb)
 static void zt_tx_report_status(struct zt_dev *z, struct ieee80211_hw *hw,
 				struct sk_buff *skb, bool legacy)
 {
-
 	if (ZT_TXM_OK(skb)) {
 		struct zt_txmeta *m = ZT_TXM(skb);
 
@@ -2966,9 +2984,8 @@ static void zt_tx_work(struct work_struct *w)
 
 	for (;;) {
 		/* 1) frames queued by .tx */
-		while ((skb = skb_dequeue(&z->txq))) {
+		while ((skb = skb_dequeue(&z->txq)))
 			zt_tx_one(z, z->hw, skb, true);
-		}
 
 		/* 2) the TXQs woken since the last pass, each drained until empty */
 		spin_lock_irqsave(&z->txq_lock, flags);
@@ -2998,7 +3015,7 @@ static void zt_tx_work(struct work_struct *w)
 				if (++rounds > ZT_TXQ_MAX_ROUNDS)
 					break;
 				for (;;) {
-					/* process context: the _ni variant; RCU only around the dequeue */
+					/* process context: _ni variant; RCU only around dequeue */
 					rcu_read_lock();
 					skb = ieee80211_tx_dequeue_ni(z->hw, txq);
 					rcu_read_unlock();
@@ -3056,11 +3073,12 @@ static int zt_mac_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 		dev_warn(&z->intf->dev, "config: no CFM for channel %u MHz\n", freq);
 	else
 		dev_dbg(&z->intf->dev, "config: channel %u MHz width %d cf1 %u\n", freq,
-			 hw->conf.chandef.width, hw->conf.chandef.center_freq1);
+			hw->conf.chandef.width, hw->conf.chandef.center_freq1);
 	mutex_unlock(&z->lock);
 idle:
 	/* rwnx_ops_config (Windows FUN_140001c20): IEEE80211_CONF_CHANGE_IDLE ->
-	 * rwnx_send_set_idle(conf.flags & IEEE80211_CONF_IDLE), after the channel. */
+	 * rwnx_send_set_idle(conf.flags & IEEE80211_CONF_IDLE), after the channel.
+	 */
 	if (changed & IEEE80211_CONF_CHANGE_IDLE) {
 		u8 v = !!(hw->conf.flags & IEEE80211_CONF_IDLE);
 
@@ -3086,6 +3104,7 @@ static int zt_mac_config_compat(struct ieee80211_hw *hw, u32 changed)
 {
 	return zt_mac_config(hw, 0, changed);
 }
+
 #define ZT_MAC_CONFIG_OP	zt_mac_config_compat
 #else
 #define ZT_MAC_CONFIG_OP	zt_mac_config
@@ -3121,7 +3140,7 @@ static void zt_mac_configure_filter(struct ieee80211_hw *hw, unsigned int change
 			dev_warn(&z->intf->dev, "MM_SET_FILTER %#010x: no CFM\n", z->rx_filter);
 		else
 			dev_dbg(&z->intf->dev, "rx filter fif=%#x -> %#010x\n",
-				 *total_flags, z->rx_filter);
+				*total_flags, z->rx_filter);
 	}
 	mutex_unlock(&z->lock);
 }
@@ -3214,7 +3233,8 @@ static void zt_scan_work(struct work_struct *w)
 	}
 	done = !aborted;
 	/* back to the operating channel while SCAN_STATE is still 1, so the fw
-	 * reports the last scanned channel too (mac80211's own retune comes later) */
+	 * reports the last scanned channel too (mac80211's own retune comes later)
+	 */
 	if (survey && READ_ONCE(z->alive) && z->hw && z->hw->conf.chandef.chan)
 		zt_set_chandef(z, &z->hw->conf.chandef);
 	if (done) {
@@ -3269,7 +3289,10 @@ static int zt_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
 		    u8 *resp, u16 rmax, u16 *rlen);
 
-/* FUN_14001ee4c MM 0x28 { sta_idx; type 0 TX / 1 RX; tid; le16 bufsz; le16 ssn } -> CFM { status } */
+/*
+ * FUN_14001ee4c MM 0x28 { sta_idx; type 0 TX / 1 RX; tid; le16 bufsz; le16 ssn }
+ * -> CFM { status }
+ */
 static int zt_v_ba_add(struct zt_dev *z, u8 sta, u8 type, u8 tid, u16 bufsz, u16 ssn, u8 *st)
 {
 	u8 b[7] = { sta, type, tid };
@@ -3337,7 +3360,7 @@ static int zt_v_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *
 		ret = zt_v_ba_add(z, zs->sta_idx, 0, p->tid, p->buf_size, zs->ba_ssn[p->tid], &st);
 		mutex_unlock(&z->lock);
 		dev_dbg(&z->intf->dev, "ba_add tx: sta %u tid %u bufsz %u ssn %u -> %u\n",
-			 zs->sta_idx, p->tid, p->buf_size, zs->ba_ssn[p->tid], st);
+			zs->sta_idx, p->tid, p->buf_size, zs->ba_ssn[p->tid], st);
 		return (ret || st) ? -EIO : 0;
 	default:
 		return -EOPNOTSUPP;
@@ -3450,7 +3473,7 @@ static int zt_v_bss_color(struct zt_dev *z, u8 vif, u8 color, bool enabled, bool
 	u8 b[5] = { vif, color & 0x3f, (enabled ? 1 : 0) | (partial ? 2 : 0) };
 
 	dev_dbg(&z->intf->dev, "bss_color: vif %u color %u en %d partial %d\n",
-		 vif, color & 0x3f, enabled, partial);
+		vif, color & 0x3f, enabled, partial);
 
 	return zt_v_msg(z, 0x005a, b, 5, true, NULL, 0, NULL);
 }
@@ -3471,7 +3494,8 @@ static int zt_v_sta_rc_update2(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed,
 }
 
 /* FUN_14001fb6c MM 0x1a { u8 vif; u8 ac; u8 uapsd; u32 edca } - the vendor sends its own
- * per-AC words (rwnx_mod_params edca_bk/be/vi/vo, .data 0x1400eb3fc), not mac80211's */
+ * per-AC words (rwnx_mod_params edca_bk/be/vi/vo, .data 0x1400eb3fc), not mac80211's
+ */
 static const u32 zt_v_edca[4] = { 0x00000217, 0x00000213, 0x0005e212, 0x0002f211 };
 
 static int zt_v_set_edca(struct zt_dev *z, u8 vif, u8 ac, bool uapsd)
@@ -3506,7 +3530,8 @@ static int zt_v_key_del(struct zt_dev *z, u8 hw_key_idx)
 }
 
 /* FUN_14001f44c MM 0x24 { vif; sta_idx; key_idx (group only); len; key[32]; cipher;
- * spp 0; pairwise } -> CFM { status; hw_key_idx } */
+ * spp 0; pairwise } -> CFM { status; hw_key_idx }
+ */
 static int zt_v_key_add(struct zt_dev *z, u8 vif, u8 sta_idx, bool pairwise,
 			const u8 *key, u8 klen, u8 key_idx, u8 cipher, u8 *cfm)
 {
@@ -3680,10 +3705,18 @@ static void zt_v_sta_body(struct zt_dev *z, struct ieee80211_vif *vif,
 				p[0x13] = 1;		/* LDPC in payload */
 			p[0x0e] = 1;			/* dcm */
 			switch (phy[3] & 0x18) {
-			case 0x00: p[0x0e] = 0; break;
-			case 0x08: p[0x0f] = 0; break;
-			case 0x10: p[0x0f] = 1; break;
-			case 0x18: p[0x0f] = 4; break;
+			case 0x00:
+				p[0x0e] = 0;
+				break;
+			case 0x08:
+				p[0x0f] = 0;
+				break;
+			case 0x10:
+				p[0x0f] = 1;
+				break;
+			case 0x18:
+				p[0x0f] = 4;
+				break;
 			}
 			if (phy[3] & 0x18) {
 				p[0x10] = (phy[3] & 0x24) == 0x24;
@@ -3777,14 +3810,14 @@ static int zt_v_mac_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vi
 	ret = zt_v_sta_del(z, zs->sta_idx);
 	mutex_unlock(&z->lock);
 	zs->valid = false;
-	if (vif->type == NL80211_IFTYPE_STATION && z->sta_idx == zs->sta_idx) {
+	if (vif->type == NL80211_IFTYPE_STATION && z->sta_idx == zs->sta_idx)
 		z->sta_valid = false;
-	}
 	return ret;
 }
 
 /* rwnx_ops_set_tim (FUN_1400037f0) -> MM 0x42 { vif; u16 aid; set }, non-blocking.
- * mac80211 may call set_tim in atomic context, so the message goes from a work. */
+ * mac80211 may call set_tim in atomic context, so the message goes from a work.
+ */
 static void zt_v_tim_work(struct work_struct *w)
 {
 	struct zt_dev *z = container_of(w, struct zt_dev, tim_work);
@@ -3866,23 +3899,40 @@ static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	int ret;
 
 	switch (key->cipher) {
-	case WLAN_CIPHER_SUITE_WEP40:	cipher = 0; break;
-	case WLAN_CIPHER_SUITE_TKIP:	cipher = 1; break;
-	case WLAN_CIPHER_SUITE_CCMP:	cipher = 2; break;
-	case WLAN_CIPHER_SUITE_WEP104:	cipher = 3; break;
+	case WLAN_CIPHER_SUITE_WEP40:
+		cipher = 0;
+		break;
+	case WLAN_CIPHER_SUITE_TKIP:
+		cipher = 1;
+		break;
+	case WLAN_CIPHER_SUITE_CCMP:
+		cipher = 2;
+		break;
+	case WLAN_CIPHER_SUITE_WEP104:
+		cipher = 3;
+		break;
 	/* fw KEY_ADD codes (re-fw-mm.md); 4 = SMS4 is a fatal fw assert, 5 = BIP is
-	 * refused: both stay in mac80211 software */
-	case WLAN_CIPHER_SUITE_GCMP:	cipher = 6; break;
-	case WLAN_CIPHER_SUITE_GCMP_256: cipher = 7; break;
-	case WLAN_CIPHER_SUITE_CCMP_256: cipher = 8; break;
-	default:			return -EOPNOTSUPP;
+	 * refused: both stay in mac80211 software
+	 */
+	case WLAN_CIPHER_SUITE_GCMP:
+		cipher = 6;
+		break;
+	case WLAN_CIPHER_SUITE_GCMP_256:
+		cipher = 7;
+		break;
+	case WLAN_CIPHER_SUITE_CCMP_256:
+		cipher = 8;
+		break;
+	default:
+		return -EOPNOTSUPP;
 	}
 	/* fatal fw asserts: key index > 3, key > 32 bytes, pairwise sta index > 9 */
 	if (key->keyidx > 3 || key->keylen > 32 || (sta && zt_sta(sta)->sta_idx > 9))
 		return -EOPNOTSUPP;
 	/* FUN_14001c744: device caps +0x15 == 1 (this dongle) keeps WEP/TKIP off the
 	 * firmware; the vendor returns 0 there, which in Linux would claim hardware
-	 * crypto that is not done, so hand them to mac80211 instead. */
+	 * crypto that is not done, so hand them to mac80211 instead.
+	 */
 	if (cipher < 4 && cipher != 2)
 		return -EOPNOTSUPP;
 	if (cipher >= 6 && !hw_gcmp)
@@ -3904,16 +3954,17 @@ static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		return -EIO;
 	if (cfm[0]) {
 		/* status 1 = cipher not in this MAC's feature bits (0x26b00004);
-		 * nothing installed, so mac80211 does it in software */
+		 * nothing installed, so mac80211 does it in software
+		 */
 		dev_dbg(&z->intf->dev, "key_add: cipher %u status %u, software crypto\n",
-			 cipher, cfm[0]);
+			cipher, cfm[0]);
 		return -EOPNOTSUPP;
 	}
 	key->hw_key_idx = cfm[1];
 	key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV;
 	dev_dbg(&z->intf->dev, "key_add: %s idx %u cipher %u sta %d -> hw %u\n",
-		 sta ? "pairwise" : "group", key->keyidx, cipher,
-		 sta ? zt_sta(sta)->sta_idx : -1, cfm[1]);
+		sta ? "pairwise" : "group", key->keyidx, cipher,
+		sta ? zt_sta(sta)->sta_idx : -1, cfm[1]);
 	return 0;
 }
 
@@ -3942,7 +3993,8 @@ static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif 
 	struct zt_vif *zv = zt_vif(vif);
 	u8 v = zv->vif_idx;
 
-	dev_dbg(&z->intf->dev, "bss_info(v): changed=%#llx vif %u type %d\n", changed, v, vif->type);
+	dev_dbg(&z->intf->dev, "bss_info: changed=%#llx vif %u type %d\n",
+		changed, v, vif->type);
 	mutex_lock(&z->lock);
 	if (changed & BSS_CHANGED_ASSOC) {
 		if (zt_v_set_vif_state(z, v, vif->cfg.assoc, vif->cfg.aid))
@@ -4016,7 +4068,8 @@ static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif 
 			goto out;
 	/* mac80211 fills he_bss_color at assoc / AP start without raising
 	 * BSS_CHANGED_HE_BSS_COLOR (measured: never seen), so apply it there too;
-	 * otherwise MAC reg 0x26b00034 stays 0 (colour unset) */
+	 * otherwise MAC reg 0x26b00034 stays 0 (colour unset)
+	 */
 	if ((changed & BSS_CHANGED_HE_BSS_COLOR) ||
 	    (info->he_support && (((changed & BSS_CHANGED_ASSOC) && vif->cfg.assoc) ||
 				  ((changed & BSS_CHANGED_BEACON_ENABLED) && info->enable_beacon))))
@@ -4178,15 +4231,17 @@ static void zt_mac_register(struct zt_dev *z)
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &zt_band_2ghz;
 	hw->wiphy->bands[NL80211_BAND_5GHZ] = &zt_band_5ghz;
 	/* vendor FUN_140003f60 hw flags that do not change the TX skb shape;
-	 * TX_AMSDU / TX_FRAG_LIST come with the TX path (2048 B linear buffer) */
+	 * TX_AMSDU / TX_FRAG_LIST come with the TX path (2048 B linear buffer)
+	 */
 	ieee80211_hw_set(hw, SPECTRUM_MGMT);
 	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
 	ieee80211_hw_set(hw, SUPPORTS_HT_CCK_RATES);
 	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
 	zt_set_caps(&zt_band_2ghz, NL80211_BAND_2GHZ);
 	zt_set_caps(&zt_band_5ghz, NL80211_BAND_5GHZ);
-	dev_dbg(&z->intf->dev, "vendor caps: HT40 SGI LDPC STBC GF, VHT80 MCS0-9, HE MCS0-11, %ux%u\n",
-		 ZT_TX_NSS, ZT_RX_NSS);
+	dev_dbg(&z->intf->dev,
+		"vendor caps: HT40 SGI LDPC STBC GF, VHT80 MCS0-9, HE MCS0-11, %ux%u\n",
+		ZT_TX_NSS, ZT_RX_NSS);
 	hw->wiphy->max_scan_ssids = 1;
 	hw->queues = 4;
 	hw->max_mtu = ZT_MAX_MTU;
@@ -4227,8 +4282,8 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	int i, ret;
 
 	dev_dbg(&intf->dev, "probing %04x:%04x (iface %d)\n",
-		 le16_to_cpu(udev->descriptor.idVendor),
-		 le16_to_cpu(udev->descriptor.idProduct), alt->desc.bInterfaceNumber);
+		le16_to_cpu(udev->descriptor.idVendor),
+		le16_to_cpu(udev->descriptor.idProduct), alt->desc.bInterfaceNumber);
 
 	z = kzalloc(sizeof(*z), GFP_KERNEL);
 	if (!z)
@@ -4274,7 +4329,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		    usb_endpoint_is_bulk_out(ep))
 			z->ep_tx = ep->bEndpointAddress;
 		dev_dbg(&intf->dev, "ep %#04x %s\n", ep->bEndpointAddress,
-			 usb_endpoint_dir_in(ep) ? "IN" : "OUT");
+			usb_endpoint_dir_in(ep) ? "IN" : "OUT");
 	}
 	if (!z->ep_out || !z->ep_in) {
 		ret = -ENODEV;
@@ -4333,7 +4388,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		z->misc_ok = true;
 
 	dev_dbg(&intf->dev, "debug: /dev/zt9612 %s\n",
-		 z->misc_ok ? "ready" : "unavailable");
+		z->misc_ok ? "ready" : "unavailable");
 #endif
 
 	zt_dbg_init(z);
@@ -4395,10 +4450,8 @@ static void zt_disconnect(struct usb_interface *intf)
 		z->misc_ok = false;
 	}
 #endif
-	if (zt_dbg_root) {
-		debugfs_remove_recursive(zt_dbg_root);
-		zt_dbg_root = NULL;
-	}
+	debugfs_remove_recursive(zt_dbg_root);
+	zt_dbg_root = NULL;
 	zt_mac_unregister(z);
 
 	if (zt_rx_stop(z)) {
