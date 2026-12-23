@@ -36,8 +36,8 @@ These interfaces send raw bytes to the firmware or change what it accepts. A mal
 
 | Interface | Meaning |
 |---|---|
-| `/dev/zt9612` `write()` | A complete `WLAN` frame (`"WLAN" + u16 hlen + u16 type + payload`) is sent as is to EP8 (control) |
-| `/dev/zt9612` `read()` / `poll()` | One complete device frame from the RX fifo. The command waiters read the same fifo. |
+| `/dev/zt9612-N` `write()` | A complete `WLAN` frame (`"WLAN" + u16 hlen + u16 type + payload`) is sent as is to EP8 (control) |
+| `/dev/zt9612-N` `read()` / `poll()` | One complete device frame from the RX fifo. The command waiters read the same fifo. |
 | ioctl `ZT_IOC_TXRAW` | A complete `WLAN` frame is sent to the TX endpoint (EP5). Unlike debugfs, it also works under `lockdown=integrity`. |
 | debugfs `tx_raw` | The same as `ZT_IOC_TXRAW`, by `write()` |
 | debugfs `vmsg` | `"<id hex> <payload hex>"` sends one control message and logs the confirm |
@@ -45,6 +45,6 @@ These interfaces send raw bytes to the firmware or change what it accepts. A mal
 | debugfs `desc_dump` | Hex-dump the next N RX descriptors |
 | debugfs `bcn_kick` | Push one beacon now |
 
-`scripts/zt9612-devtest.py` uses `/dev/zt9612`, so it needs a debug build.
+`scripts/zt9612-devtest.py` uses `/dev/zt9612-N` (one node per adapter, numbered from 0 in probe order; `/sys/class/misc/zt9612-N/device` links to the USB interface; pick one with `--dev`), so it needs a debug build.
 
 Loading any out-of-tree module taints the kernel with `O`, and an unsigned one adds `E`. Both are expected.

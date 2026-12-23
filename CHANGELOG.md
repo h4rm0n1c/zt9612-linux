@@ -18,7 +18,7 @@
   (`scripts/zt9612-fwcutter.py`).
 - Cleanup: the community-template path and the experiment parameters are
   gone (the tested values are built in); four parameters remain
-  (`fw_bcn`, `ack_rep`, `survey`, `hw_gcmp`). `/dev/zt9612` and the
+  (`fw_bcn`, `ack_rep`, `survey`, `hw_gcmp`). `/dev/zt9612-N` and the
   debugfs files that write to the firmware are only built with
   `make DEBUG=1`. `driver/zt9612_fw.c` removed. Comments, log messages and
   the documentation are in English; routine messages are `dev_dbg`.
@@ -46,6 +46,13 @@
     shared one). `tx_frames` is a full-width counter, debugfs file
     operations hold a module reference, and `rx_bcn_ours` (a hard-coded
     address prefix) is gone.
+  - The debug device is `/dev/zt9612-N`, one per adapter, numbered from an
+    IDA (as hidraw and watchdog do) with the USB interface as its parent; a
+    second adapter used to fail `misc_register()` on the fixed name. An open
+    file now holds a reference to the instance, so unplugging the adapter
+    while it is open no longer frees the instance under it; its calls
+    return `-ENODEV` and the instance is freed on the last close.
+    `zt9612-devtest.py` takes `--dev`.
   - `install-driver.sh` is in English and installs the firmware with the
     fwcutter instead of checking one pinned hash; the cutter gained
     `--check FW_BIN`.

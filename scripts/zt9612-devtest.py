@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""ZT9612U IPC round-trip self-test over /dev/zt9612.
+"""ZT9612U IPC round-trip self-test over /dev/zt9612-N.
 
 Needs a driver built with `make DEBUG=1` (only that build creates
-/dev/zt9612), loaded (sudo modprobe zt9612). Python standard library only,
+/dev/zt9612-N, one per adapter), loaded (sudo modprobe zt9612). Python standard library only,
 no pyusb.
 
 Usage:
@@ -17,7 +17,7 @@ import struct
 import sys
 import time
 
-DEV = "/dev/zt9612"
+import glob
 
 # Host-to-device MM messages used by the driver (common ones only)
 MM_REQ = {
@@ -72,11 +72,20 @@ def roundtrip(fd, mid, params, want, timeout=3.0):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="/dev/zt9612 IPC round-trip self-test")
+    ap = argparse.ArgumentParser(description="/dev/zt9612-N IPC round-trip self-test")
+    ap.add_argument("--dev", help="debug device (default: the only /dev/zt9612-*)")
     ap.add_argument("--seconds", type=int, default=0,
                     help="after the round trips, probe every 5 s for this many seconds (heartbeat / stability check)")
     args = ap.parse_args()
 
+    if args.dev:
+        DEV = args.dev
+    else:
+        devs = sorted(glob.glob("/dev/zt9612-*"))
+        if len(devs) > 1:
+            print("several adapters (%s): pick one with --dev" % " ".join(devs))
+            return 1
+        DEV = devs[0] if devs else "/dev/zt9612-0"
     if not os.path.exists(DEV):
         print("%s not found: is a make DEBUG=1 driver loaded? (sudo modprobe zt9612; sudo dmesg | tail -30)" % DEV)
         return 1

@@ -54,7 +54,7 @@ collect "Module version" 'cat /sys/module/zt9612/version 2>/dev/null || echo "(m
 collect "Firmware checksums (compare with firmware/README.md)" \
 	'sha256sum /lib/firmware/zt9612_fw.bin /lib/firmware/zt9612_settings.bin 2>&1'
 collect "Interfaces" 'ip -br link 2>/dev/null; command -v iw >/dev/null && iw dev 2>/dev/null'
-collect "/dev/zt9612 (make DEBUG=1 builds only)" 'ls -l /dev/zt9612 2>&1 || echo "(no /dev/zt9612)"'
+collect "/dev/zt9612-N (make DEBUG=1 builds only)" 'ls -l /dev/zt9612-* 2>&1 || echo "(no /dev/zt9612-N)"'
 collect "Module parameters" 'for f in /sys/module/zt9612/parameters/*; do [ -e "$f" ] && printf "%s = %s\n" "$(basename "$f")" "$(cat "$f")"; done 2>/dev/null || echo "(module not loaded)"'
 collect "Secure Boot" 'command -v mokutil >/dev/null && mokutil --sb-state 2>&1 || echo "(mokutil not available)"'
 collect "dmesg (last 200 lines)" 'dmesg 2>/dev/null | tail -200 || sudo -n dmesg 2>/dev/null | tail -200 || echo "(cannot read dmesg: needs root or kernel.dmesg_restrict=0)"'

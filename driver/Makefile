@@ -6,7 +6,7 @@
 # Kernel tree: KERNEL_SRC / KSRC / KDIR, default /lib/modules/$(uname -r)/build.
 #
 #   make              build zt9612.ko
-#   make DEBUG=1      also build the debug interfaces (/dev/zt9612, debugfs
+#   make DEBUG=1      also build the debug interfaces (/dev/zt9612-N, debugfs
 #                     tx_raw / vmsg / rx_filter_or / desc_dump / bcn_kick);
 #                     they can crash the firmware, never use them in production
 #   make sign         build and sign with a MOK key (Secure Boot)

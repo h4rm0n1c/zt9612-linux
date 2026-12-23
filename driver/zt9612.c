@@ -27,6 +27,7 @@
 #include <linux/uaccess.h>
 #include <linux/debugfs.h>
 #include <linux/kfifo.h>
+#include <linux/kref.h>
 #include <linux/wait.h>
 #include <linux/completion.h>
 #include <linux/workqueue.h>
@@ -37,6 +38,7 @@
 #include <net/mac80211.h>
 #ifdef ZT9612_DEBUG
 #include <linux/miscdevice.h>
+#include <linux/idr.h>
 #include <linux/poll.h>
 #endif
 
@@ -155,9 +157,11 @@ struct zt_dev {
 #ifdef ZT9612_DEBUG
 	u32			rx_filter_or;	/* debugfs rx_filter_or: extra NXMAC bits */
 	u32			desc_dump;	/* debugfs: hex-dump the next N RX descriptors */
-	struct miscdevice	misc;
-	bool			misc_ok;
+	struct miscdevice	misc;	/* /dev/zt9612-N, N from zt_misc_ida */
+	char			misc_name[16];
+	int			misc_id;
 #endif
+	struct kref		ref;	/* probe + each open /dev/zt9612-N */
 
 	/* firmware VIF created by add_interface */
 	u8			fw_vif_type;
@@ -234,6 +238,8 @@ struct zt_dev {
 	u16			last_other_type;
 	u32			ipc_hist[2048];	/* per message id (task << 8 | index) */
 };
+
+static void zt_delete(struct kref *ref);
 
 static void zt_v_bcn_work(struct work_struct *w);
 static void zt_v_bcn_arm(struct zt_dev *z, bool on);
@@ -1551,7 +1557,7 @@ out:
  * change what it accepts, and a malformed message is a fatal firmware assert
  * (the device drops back to its CD-ROM identity), so they are not built by
  * default:
- *   /dev/zt9612       read: IPC frames from the RX fifo; write / ioctl
+ *   /dev/zt9612-N     read: IPC frames from the RX fifo; write / ioctl
  *                     ZT_IOC_TXRAW: a raw "WLAN" frame to EP8 / EP5
  *   debugfs tx_raw    a raw "WLAN" frame to EP5
  *   debugfs rx_filter_or, desc_dump, bcn_kick, vmsg (see below)
@@ -1559,7 +1565,7 @@ out:
 #define ZT_TXRAW_MAX	8192	/* vendor tx_agg_max_len */
 
 /*
- * /dev/zt9612 ioctl ZT_IOC_TXRAW: user space passes a complete WLAN frame
+ * /dev/zt9612-N ioctl ZT_IOC_TXRAW: user space passes a complete WLAN frame
  * (8-byte header, no padding), sent as is to the TX endpoint. Unlike
  * debugfs, this also works under lockdown=integrity (Secure Boot).
  */
@@ -1732,11 +1738,21 @@ static const struct file_operations zt_dbg_vmsg_fops = {
 	.write = zt_dbg_vmsg_write,
 };
 
-/* ------------------------------------------------------------------ /dev/zt9612 */
+/* ---------------------------------------------------------------- /dev/zt9612-N */
+/*
+ * One node per adapter, numbered from an IDA like hidraw or watchdog, with the
+ * USB interface as parent so /sys/class/misc/zt9612-N/device names the port.
+ * An open file holds a reference: after unplug, its calls return -ENODEV and
+ * the instance is freed on the last close.
+ */
+static DEFINE_IDA(zt_misc_ida);
+
 static int zt_open(struct inode *inode, struct file *file)
 {
 	struct zt_dev *z = container_of(file->private_data, struct zt_dev, misc);
 
+	/* misc_open() holds misc_mtx, which misc_deregister() also takes */
+	kref_get(&z->ref);
 	file->private_data = z;
 	return 0;
 }
@@ -1835,6 +1851,9 @@ static ssize_t zt_write(struct file *file, const char __user *buf, size_t count,
 
 static int zt_release(struct inode *inode, struct file *file)
 {
+	struct zt_dev *z = file->private_data;
+
+	kref_put(&z->ref, zt_delete);
 	return 0;
 }
 
@@ -3476,8 +3495,10 @@ static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
 	ret = zt_cmd_fifo_resp(z, id, b, len, wait ? id + 1 : -1, 1000, tmp, sizeof(tmp),
 			       &rl);
 	if (ret) {
-		dev_warn(&z->intf->dev, "vmsg %#06x: %s\n", id,
-			 ret == -ETIMEDOUT ? "no CFM" : "send failed");
+		/* after unplug every teardown message fails; only a live device warns */
+		if (READ_ONCE(z->alive))
+			dev_warn(&z->intf->dev, "vmsg %#06x: %s\n", id,
+				 ret == -ETIMEDOUT ? "no CFM" : "send failed");
 		return ret;
 	}
 	if (resp)
@@ -4384,6 +4405,10 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		return -ENOMEM;
 	z->udev = udev;
 	z->intf = intf;
+	kref_init(&z->ref);
+#ifdef ZT9612_DEBUG
+	z->misc_id = -1;
+#endif
 	z->mac = kmalloc(6, GFP_KERNEL);
 	if (!z->mac) {
 		kfree(z);
@@ -4472,18 +4497,26 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	schedule_delayed_work(&z->hb_work, msecs_to_jiffies(HB_INTERVAL_MS));
 
 #ifdef ZT9612_DEBUG
-	z->misc.minor = MISC_DYNAMIC_MINOR;
-	z->misc.name = "zt9612";
-	z->misc.fops = &zt_fops;
-	z->misc.mode = 0660;
-	ret = misc_register(&z->misc);
-	if (ret)
-		dev_warn(&intf->dev, "misc_register failed: %d\n", ret);
+	z->misc_id = ida_alloc(&zt_misc_ida, GFP_KERNEL);
+	if (z->misc_id >= 0) {
+		snprintf(z->misc_name, sizeof(z->misc_name), DRV_NAME "-%d", z->misc_id);
+		z->misc.minor = MISC_DYNAMIC_MINOR;
+		z->misc.name = z->misc_name;
+		z->misc.fops = &zt_fops;
+		z->misc.parent = &intf->dev;
+		z->misc.mode = 0660;
+		ret = misc_register(&z->misc);
+		if (ret) {
+			ida_free(&zt_misc_ida, z->misc_id);
+			z->misc_id = -1;
+		}
+	} else {
+		ret = z->misc_id;
+	}
+	if (z->misc_id < 0)
+		dev_warn(&intf->dev, "debug device not registered: %d\n", ret);
 	else
-		z->misc_ok = true;
-
-	dev_dbg(&intf->dev, "debug: /dev/zt9612 %s\n",
-		z->misc_ok ? "ready" : "unavailable");
+		dev_info(&intf->dev, "debug: /dev/%s\n", z->misc_name);
 #endif
 
 	zt_mac_register(z);
@@ -4540,9 +4573,10 @@ static void zt_disconnect(struct usb_interface *intf)
 	wake_up_interruptible_all(&z->rx_wait);	/* wake blocked read() */
 
 #ifdef ZT9612_DEBUG
-	if (z->misc_ok) {
-		misc_deregister(&z->misc);
-		z->misc_ok = false;
+	if (z->misc_id >= 0) {
+		misc_deregister(&z->misc);	/* no new opens after this */
+		ida_free(&zt_misc_ida, z->misc_id);
+		z->misc_id = -1;
 	}
 #endif
 	zt_mac_unregister(z);		/* also removes the debugfs files */
@@ -4558,6 +4592,14 @@ static void zt_disconnect(struct usb_interface *intf)
 		dev_warn(&intf->dev, "disconnected (teardown incomplete, instance leaked)\n");
 		return;
 	}
+	dev_dbg(&intf->dev, "disconnected\n");
+	kref_put(&z->ref, zt_delete);	/* an open debug file may hold the last one */
+}
+
+static void zt_delete(struct kref *ref)
+{
+	struct zt_dev *z = container_of(ref, struct zt_dev, ref);
+
 	kfifo_free(&z->rx_fifo);
 	zt_v_txe_free(z);
 	kfree(z->tx);
@@ -4566,7 +4608,6 @@ static void zt_disconnect(struct usb_interface *intf)
 	kfree(z->rx);
 	kfree(z->mac);
 	kfree(z);
-	dev_dbg(&intf->dev, "disconnected\n");
 }
 
 static const struct usb_device_id zt_id_table[] = {
