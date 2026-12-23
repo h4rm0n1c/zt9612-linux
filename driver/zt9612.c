@@ -622,7 +622,21 @@ struct zt_dev {
 	u32			tbtt_cnt, ackrep_cnt, bcn_cnt, rx_multi;
 	u32			rx_v_drop[4];
 	u32			rx_bcn_ours;
-	u32			bcnloss_cnt;	/* MM_CONNECTION_LOSS_IND seen */	/* diag: beacons from 02:00:00:00:* */	/* fcs, decr_err, prot-but-unenc, bad decr_type */
+	u32			bcnloss_cnt;	/* MM_CONNECTION_LOSS_IND seen */
+	/* vendor TX engine (FUN_140030a04/FUN_14003120c/FUN_140031854), v_async */
+	struct zt_txe		*txe;		/* ZT_TXE_N aggregate controls */
+	struct work_struct	ba_work;	/* none_tx_status BA starts, out of irq */
+	spinlock_t		ba_lock;
+	int			ba_n;
+	struct { u8 a1[ETH_ALEN], a2[ETH_ALEN], tid; } ba_q[8];
+	struct zt_txe		*txe_cur;	/* being filled */
+	unsigned long		txe_free;	/* bitmap of idle controls */
+	spinlock_t		txe_lock;
+	wait_queue_head_t	txe_wait;
+	struct usb_anchor	txe_anchor;
+	atomic_t		txe_inflight;	/* units submitted, not completed */
+	bool			txe_stopped;	/* mac80211 queues stopped by us */
+	u32			txe_xfers, txe_units, txe_multi, txe_err;	/* diag: beacons from 02:00:00:00:* */	/* fcs, decr_err, prot-but-unenc, bad decr_type */
 	/* indication fallbacks (ind_fallback): see zt_v_bcn_timer / zt_v_tx_meta */
 	struct hrtimer		bcn_timer;
 	u16			bcn_int;	/* TU */
@@ -643,6 +657,10 @@ struct zt_dev {
 	u8			*mac;
 
 	struct urb		*rx_urb;
+#define ZT_RX_URBS_MAX	64
+	struct urb		*rx_urbs[ZT_RX_URBS_MAX];
+	int			rx_n;
+	atomic_t		rx_pending;
 	u8			*rx_buf;
 	struct kfifo		rx_fifo;
 	wait_queue_head_t	rx_wait;
@@ -801,6 +819,8 @@ struct zt_v_bl {
 static void zt_v_bcn_loss_iter(void *data, u8 *mac, struct ieee80211_vif *vif);
 
 static void zt_v_ack_report(struct zt_dev *z, const u8 *p, int len);
+static void zt_tx_one_sync(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff *skb,
+			   bool legacy);
 static int zt_v_tx_skb(struct zt_dev *z, struct sk_buff *skb);
 static void zt_v_free(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff *skb);
 
@@ -2339,6 +2359,10 @@ static void zt_dbg_init(struct zt_dev *z)
 	debugfs_create_u32("desc_dump", 0600, zt_dbg_root, &z->desc_dump);
 	debugfs_create_u32("tbtt_cnt", 0400, zt_dbg_root, &z->tbtt_cnt);
 	debugfs_create_u32("rx_multi", 0400, zt_dbg_root, &z->rx_multi);
+	debugfs_create_u32("txe_xfers", 0400, zt_dbg_root, &z->txe_xfers);
+	debugfs_create_u32("txe_units", 0400, zt_dbg_root, &z->txe_units);
+	debugfs_create_u32("txe_multi", 0400, zt_dbg_root, &z->txe_multi);
+	debugfs_create_u32("txe_err", 0400, zt_dbg_root, &z->txe_err);
 	debugfs_create_u32("bcnloss_cnt", 0400, zt_dbg_root, &z->bcnloss_cnt);
 	debugfs_create_u32("rx_bcn_ours", 0400, zt_dbg_root, &z->rx_bcn_ours);
 	debugfs_create_u32("rx_v_drop_fcs", 0400, zt_dbg_root, &z->rx_v_drop[0]);
@@ -2417,6 +2441,12 @@ static bool vendor_ctl;		/* defined with its module_param further down */
  *  - pushes beacons from a host timer at the beacon interval on the mgmt queue (5).
  * Each switches back to the vendor path the first time the indication is seen.
  */
+static int rx_urbs = 16;
+module_param(rx_urbs, int, 0444);
+MODULE_PARM_DESC(rx_urbs, "bulk-IN reads kept in flight (vendor pool 0x180; default 16, max 64)");
+static int v_async = 1;
+module_param(v_async, int, 0444);
+MODULE_PARM_DESC(v_async, "vendor TX engine: async bulk transfers, up to 8 MPDUs packed per transfer (FUN_140030a04); 0 = one synchronous transfer per frame");
 static int ind_fallback = 1;
 module_param(ind_fallback, int, 0644);
 MODULE_PARM_DESC(ind_fallback, "host-side TX-status/beacon timing while the firmware sends no ACK/TBTT indications (default 1)");
@@ -3575,6 +3605,7 @@ static void zt_rx_complete(struct urb *urb)
 {
 	struct zt_dev *z = urb->context;
 	int len = urb->actual_length;
+	u8 *rxb = urb->transfer_buffer;	/* one of rx_urbs buffers */
 
 	/*
 	 * 临时诊断（默认关闭）：USB 层每收到一笔 WLAN 传输打一行。
@@ -3587,17 +3618,17 @@ static void zt_rx_complete(struct urb *urb)
 	 * 窗口内直接对照。预算 = 模块参数 rx_debug：`echo N > .../rx_debug`。
 	 */
 	if (rx_debug_left > 0 && urb->status == 0 && len >= 8 &&
-	    !memcmp(z->rx_buf, "WLAN", 4)) {
-		u16 dh = get_unaligned_le16(z->rx_buf + 4);
-		u16 dt = get_unaligned_le16(z->rx_buf + 6);
+	    !memcmp(rxb, "WLAN", 4)) {
+		u16 dh = get_unaligned_le16(rxb + 4);
+		u16 dt = get_unaligned_le16(rxb + 6);
 		static unsigned int rx_dbg_bcn;
 		static unsigned int rx_dbg_ipc;
 
 		if ((dt == T_RX_DATA0 || dt == T_RX_DATA4) &&
 		    dh >= (dt == T_RX_DATA4 ? 52 : 48) + 24 && 8 + dh <= len) {
 			u16 dlen = (dt == T_RX_DATA4) ? 52 : 48;
-			const u8 *d = z->rx_buf + 8 + (dt == T_RX_DATA4 ? 4 : 0);
-			const u8 *p = z->rx_buf + 8 + dlen;	/* MPDU */
+			const u8 *d = rxb + 8 + (dt == T_RX_DATA4 ? 4 : 0);
+			const u8 *p = rxb + 8 + dlen;	/* MPDU */
 			u16 fc = get_unaligned_le16(p);
 			bool bcn = ((fc & 0x00fc) == 0x0080 ||
 				    (fc & 0x00fc) == 0x0050);
@@ -3631,15 +3662,16 @@ static void zt_rx_complete(struct urb *urb)
 
 	/* D9：卸载中（alive=0）不再碰任何缓冲，只回报回收完成 */
 	if (!READ_ONCE(z->alive)) {
-		complete(&z->rx_done);
+		if (atomic_dec_and_test(&z->rx_pending))
+			complete(&z->rx_done);
 		return;
 	}
-	if (urb->status == 0 && len >= 8 && !memcmp(z->rx_buf, "WLAN", 4)) {
+	if (urb->status == 0 && len >= 8 && !memcmp(rxb, "WLAN", 4)) {
 		u16 flen = (u16)len;
-		u16 ftype = get_unaligned_le16(z->rx_buf + 6);
+		u16 ftype = get_unaligned_le16(rxb + 6);
 
 		{	/* diag: bytes past the first unit (hlen + 8)? */
-			u16 h0 = get_unaligned_le16(z->rx_buf + 4);
+			u16 h0 = get_unaligned_le16(rxb + 4);
 			int nx = ALIGN(h0 + 8, 4);
 
 			if (len > h0 + 8 + 4) {
@@ -3649,7 +3681,7 @@ static void zt_rx_complete(struct urb *urb)
 					dev_info(&z->intf->dev,
 						 "rx multi: len %d unit0 t%04x h%u, tail@%d: %*phN\n",
 						 len, ftype, h0, nx, min_t(int, len - nx, 24),
-						 z->rx_buf + min(nx, len));
+						 rxb + min(nx, len));
 				}
 			}
 		}
@@ -3666,7 +3698,7 @@ static void zt_rx_complete(struct urb *urb)
 			if (ipc_log > 0) {
 				ipc_log--;
 				dev_info(&z->intf->dev, "rx t0300 len %u: %*phN\n", flen,
-					 min_t(int, flen, 64), z->rx_buf);
+					 min_t(int, flen, 64), rxb);
 			}
 		}
 		else {
@@ -3674,11 +3706,11 @@ static void zt_rx_complete(struct urb *urb)
 			z->last_other_type = ftype;
 		}
 		if (ftype == 0x0100)
-			zt_note_msg(z, z->rx_buf, len);
+			zt_note_msg(z, rxb, len);
 
 		/* firmware indications the vendor dispatches itself (table 0x1400eb440) */
 		if (vendor_ctl && ftype == 0x0100 && len >= 16) {
-			u16 mid = get_unaligned_le16(z->rx_buf + 8);
+			u16 mid = get_unaligned_le16(rxb + 8);
 
 			if (mid == 0x002c) {		/* MM_PRIMARY_TBTT_IND */
 				z->tbtt_cnt++;
@@ -3688,7 +3720,7 @@ static void zt_rx_complete(struct urb *urb)
 				goto resubmit;
 			}
 			if (mid == 0x0043) {		/* MM_CONNECTION_LOSS_IND, params { u8 vif } */
-				struct zt_v_bl bl = { .idx = z->rx_buf[16] };
+				struct zt_v_bl bl = { .idx = rxb[16] };
 
 				z->bcnloss_cnt++;
 				ieee80211_iterate_active_interfaces_atomic(z->hw,
@@ -3696,14 +3728,14 @@ static void zt_rx_complete(struct urb *urb)
 				goto resubmit;
 			}
 			if (mid == 0x0083) {		/* MM_ACK_REPORT_IND */
-				zt_v_ack_report(z, z->rx_buf + 16, len - 16);
+				zt_v_ack_report(z, rxb + 16, len - 16);
 				goto resubmit;
 			}
 		}
 		/* only IPC goes to the command waiters; data frames there just fill it */
 		if ((!vendor_ctl || ftype == 0x0100) && kfifo_avail(&z->rx_fifo) >= flen + 2) {
 			kfifo_in(&z->rx_fifo, (u8 *)&flen, 2);
-			kfifo_in(&z->rx_fifo, z->rx_buf, flen);
+			kfifo_in(&z->rx_fifo, rxb, flen);
 			wake_up_interruptible(&z->rx_wait);
 		}
 		/*
@@ -3714,37 +3746,61 @@ static void zt_rx_complete(struct urb *urb)
 		 * mac80211 的 local->started=0，此时注帧会在 rx.c:5475 打 WARNING。
 		 */
 		if (READ_ONCE(z->hw) && READ_ONCE(z->mac_started))
-			zt_rx_inject(z, z->rx_buf, len);
+			zt_rx_inject(z, rxb, len);
 	}
 resubmit:
-	if (READ_ONCE(z->rx_running)) {
-		usb_submit_urb(urb, GFP_ATOMIC);
+	if (READ_ONCE(z->rx_running) && !usb_submit_urb(urb, GFP_ATOMIC)) {
+		return;
 	} else {
 		/*
 		 * D9：停止 RX 时也要唤醒等待者。原实现只在 alive==0 时 complete()，
 		 * 于是设备正常但 RX 处于空闲（URB 在途等数据）时，zt_rx_stop() 会白等满
 		 * 2 秒并走到"泄漏实例"分支。
 		 */
-		complete(&z->rx_done);
+		if (atomic_dec_and_test(&z->rx_pending))
+			complete(&z->rx_done);
 	}
 }
 
+/*
+ * RX: the vendor keeps a pool of RX_URB_POOL_CNT = 0x180 read requests
+ * (FUN_1400750d0, usb_adapter.c); one MPDU per transfer on this chip. We keep
+ * rx_urbs reads in flight (one was a hard ~4.5k frames/s ceiling, 12-23).
+ */
 static int zt_rx_start(struct zt_dev *z)
 {
-	z->rx_urb = usb_alloc_urb(0, GFP_KERNEL);
-	if (!z->rx_urb)
-		return -ENOMEM;
-	z->rx_buf = kmalloc(ZT_RX_BUF_SIZE, GFP_KERNEL);
-	if (!z->rx_buf)
-		return -ENOMEM;
+	int i, n = clamp(rx_urbs, 1, ZT_RX_URBS_MAX);
 
-	usb_fill_bulk_urb(z->rx_urb, z->udev, usb_rcvbulkpipe(z->udev, z->ep_in),
-			  z->rx_buf, ZT_RX_BUF_SIZE, zt_rx_complete, z);
+	z->rx_urb = NULL;
+	z->rx_buf = NULL;
+	z->rx_n = 0;
+	init_completion(&z->rx_done);
+	atomic_set(&z->rx_pending, 0);
 	z->rx_running = true;
-	if (usb_submit_urb(z->rx_urb, GFP_KERNEL)) {
-		z->rx_running = false;	/* 未提交成功 → 不会有 completion */
+	for (i = 0; i < n; i++) {
+		struct urb *u = usb_alloc_urb(0, GFP_KERNEL);
+		u8 *b = kmalloc(ZT_RX_BUF_SIZE, GFP_KERNEL);
+
+		if (!u || !b) {
+			usb_free_urb(u);
+			kfree(b);
+			break;
+		}
+		usb_fill_bulk_urb(u, z->udev, usb_rcvbulkpipe(z->udev, z->ep_in),
+				  b, ZT_RX_BUF_SIZE, zt_rx_complete, z);
+		z->rx_urbs[z->rx_n++] = u;
+		atomic_inc(&z->rx_pending);
+		if (usb_submit_urb(u, GFP_KERNEL)) {
+			atomic_dec(&z->rx_pending);	/* no completion will come */
+			break;
+		}
+	}
+	if (!atomic_read(&z->rx_pending)) {
+		z->rx_running = false;
 		return -EIO;
 	}
+	z->rx_urb = z->rx_urbs[0];
+	z->rx_buf = z->rx_urbs[0]->transfer_buffer;
 	return 0;
 }
 
@@ -3759,25 +3815,31 @@ static int zt_rx_stop(struct zt_dev *z)
 {
 	int ret = 0;
 
-	if (!z->rx_urb)
+	int i;
+
+	if (!z->rx_n)
 		goto out;
 	if (READ_ONCE(z->rx_running)) {
 		WRITE_ONCE(z->rx_running, false);
-		usb_poison_urb(z->rx_urb);
-		if (!wait_for_completion_timeout(&z->rx_done, msecs_to_jiffies(2000))) {
+		for (i = 0; i < z->rx_n; i++)
+			usb_unlink_urb(z->rx_urbs[i]);
+		if (atomic_read(&z->rx_pending) &&
+		    !wait_for_completion_timeout(&z->rx_done, msecs_to_jiffies(2000))) {
 			dev_warn(&z->intf->dev,
 				 "rx urb 2s 未回收（设备可能已挂死），泄漏该实例以避免 UAF\n");
 			ret = -ETIMEDOUT;
 			goto out;
 		}
 	}
-	usb_free_urb(z->rx_urb);
-	z->rx_urb = NULL;
-out:
-	if (!ret) {
-		kfree(z->rx_buf);
-		z->rx_buf = NULL;
+	for (i = 0; i < z->rx_n; i++) {
+		kfree(z->rx_urbs[i]->transfer_buffer);
+		usb_free_urb(z->rx_urbs[i]);
+		z->rx_urbs[i] = NULL;
 	}
+	z->rx_n = 0;
+	z->rx_urb = NULL;
+	z->rx_buf = NULL;
+out:
 	return ret;
 }
 
@@ -4300,6 +4362,8 @@ struct zt_sta {
 	bool valid;
 	u8 sta_idx, hw_sta_idx, vif_idx;	/* vendor sta+0x168/0x169/0x16a */
 	u16 paid_gid;				/* (paid << 6) | gid, sta+0x16c/0x16e */
+	unsigned long ba_tried;			/* TIDs none_tx_status has started BA on */
+	u16 ba_ssn[IEEE80211_NUM_TIDS];		/* txq+0x56: ssn saved at TX_START */
 };
 
 static struct zt_vif *zt_vif(struct ieee80211_vif *vif)
@@ -4329,6 +4393,31 @@ static void zt_v_bcn_loss_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
 
 	if (vif->type == NL80211_IFTYPE_STATION && zt_vif(vif)->vif_idx == bl->idx)
 		ieee80211_beacon_loss(vif);
+}
+
+static int zt_v_sta_rc_update2(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed, u8 bw, u8 nss);
+
+/* rwnx_ops_set_rts_threshold (FUN_140002b50): returns 0, nothing sent */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+static int zt_v_mac_set_rts(struct ieee80211_hw *hw, u32 value)
+#else
+static int zt_v_mac_set_rts(struct ieee80211_hw *hw, int radio_idx, u32 value)
+#endif
+{
+	return 0;
+}
+
+/* ztop_ops_sta_rc_update (FUN_1400014e0): only BW/NSS changes, sta->bandwidth + rx_nss */
+static void zt_v_mac_sta_rc_update(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+				   struct ieee80211_sta *sta, u32 changed)
+{
+	struct zt_dev *z = zt_from_hw(hw);
+	struct zt_sta *zs = zt_sta(sta);
+
+	if (!(changed & (IEEE80211_RC_BW_CHANGED | IEEE80211_RC_NSS_CHANGED)) || !zs->valid)
+		return;
+	zt_v_sta_rc_update2(z, zt_vif(vif)->vif_idx, zs->sta_idx, (u8)changed,
+			    sta->deflink.bandwidth, sta->deflink.rx_nss);
 }
 
 static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
@@ -4503,9 +4592,80 @@ static void zt_v_free(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff 
 	ieee80211_free_txskb(hw, skb);
 }
 
+/*
+ * none_tx_status (FUN_1400156f0), the tx_status of the vendor's no-op rate
+ * controller "ztop_none_rc": the firmware picks the rates, the host only opens
+ * BA sessions -- ieee80211_start_tx_ba_session(sta, tid, 5000) for acked unicast
+ * QoS data, not EAPOL, to an HT peer. Linux equivalent of an empty get_rate is
+ * HAS_RATE_CONTROL, under which mac80211 starts no BA sessions itself.
+ */
+static void zt_v_ba_kick(struct ieee80211_hw *hw, struct sk_buff *skb)
+{
+	struct ieee80211_hdr *h = (void *)skb->data;
+	struct ieee80211_sta *sta;
+	u8 tid;
+
+	if (!ieee80211_hw_check(hw, AMPDU_AGGREGATION) || skb->len < 26 ||
+	    !ieee80211_is_data_qos(h->frame_control) || is_multicast_ether_addr(h->addr1) ||
+	    skb->protocol == cpu_to_be16(ETH_P_PAE))
+		return;
+	tid = ieee80211_get_tid(h);
+	if (tid >= IEEE80211_NUM_TIDS)
+		return;
+	rcu_read_lock();
+	sta = ieee80211_find_sta_by_ifaddr(hw, h->addr1, h->addr2);
+	if (sta && sta->deflink.ht_cap.ht_supported &&
+	    !test_and_set_bit(tid, &zt_sta(sta)->ba_tried)) {
+		struct zt_dev *z = zt_from_hw(hw);
+		unsigned long fl;
+
+		spin_lock_irqsave(&z->ba_lock, fl);
+		if (z->ba_n < ARRAY_SIZE(z->ba_q)) {
+			memcpy(z->ba_q[z->ba_n].a1, h->addr1, ETH_ALEN);
+			memcpy(z->ba_q[z->ba_n].a2, h->addr2, ETH_ALEN);
+			z->ba_q[z->ba_n++].tid = tid;
+			schedule_work(&z->ba_work);
+		} else {
+			clear_bit(tid, &zt_sta(sta)->ba_tried);
+		}
+		spin_unlock_irqrestore(&z->ba_lock, fl);
+	}
+	rcu_read_unlock();
+}
+
+static void zt_v_ba_work(struct work_struct *w)
+{
+	struct zt_dev *z = container_of(w, struct zt_dev, ba_work);
+	unsigned long fl;
+
+	for (;;) {
+		struct ieee80211_sta *sta;
+		u8 a1[ETH_ALEN], a2[ETH_ALEN], tid;
+
+		spin_lock_irqsave(&z->ba_lock, fl);
+		if (!z->ba_n) {
+			spin_unlock_irqrestore(&z->ba_lock, fl);
+			return;
+		}
+		z->ba_n--;
+		memcpy(a1, z->ba_q[z->ba_n].a1, ETH_ALEN);
+		memcpy(a2, z->ba_q[z->ba_n].a2, ETH_ALEN);
+		tid = z->ba_q[z->ba_n].tid;
+		spin_unlock_irqrestore(&z->ba_lock, fl);
+		rcu_read_lock();
+		sta = ieee80211_find_sta_by_ifaddr(z->hw, a1, a2);
+		if (sta && ieee80211_start_tx_ba_session(sta, tid, 5000))
+			clear_bit(tid, &zt_sta(sta)->ba_tried);
+		rcu_read_unlock();
+	}
+}
+
 static void zt_v_status(struct ieee80211_hw *hw, struct sk_buff *skb, bool acked, bool ampdu)
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+
+	if (acked)
+		zt_v_ba_kick(hw, skb);
 
 	ieee80211_tx_info_clear_status(info);
 	info->status.rates[0].idx = -1;
@@ -4622,8 +4782,241 @@ static void zt_tx_report_status(struct zt_dev *z, struct ieee80211_hw *hw,
 	ieee80211_tx_status_irqsafe(hw, skb);
 }
 
+/*
+ * Vendor TX engine. FUN_140030a04 (TX thread) / FUN_14003120c (append):
+ * every txu on USB queue <= 3 goes into one of 32 aggregate buffers of 0x2000;
+ * at most 8 txus each, a 16-byte gap before every unit but the first, each unit
+ * advancing roundup8(8 + 28 + mpdu + icv); transfer limit 6344. Flush before an
+ * append when it won't fit, the USB queue differs from the first unit's, or the
+ * queue is > 3 (sent alone); after it when off >= 6344 - 0x58, 8 units, or the
+ * unit is VIP; and whenever the queue drains. ZLP on max-packet multiples.
+ * FUN_140031854: stop all mac80211 queues at 128 txus in flight, wake at 64
+ * (thresholds 0x380/0x3c0 of a 1024-entry pool, FUN_140003ee0, one vif).
+ */
+#define ZT_TXE_N	32
+#define ZT_TXE_BUF	0x2000
+#define ZT_TXE_LIMIT	6344
+#define ZT_TXE_UNITS	8
+#define ZT_TXE_STOP	128
+#define ZT_TXE_WAKE	64
+
+struct zt_txe {
+	struct zt_dev *z;
+	struct urb *urb;
+	u8 *buf;
+	int off, n, idx;
+	u8 q;
+	struct sk_buff *skb[ZT_TXE_UNITS];
+};
+
+/* FUN_1400092f0: TID -> USB queue; non-QoS frames are "other" (5), inferred */
+static u8 zt_v_usbq(const struct sk_buff *skb)
+{
+	static const u8 map[8] = { 2, 3, 3, 2, 1, 1, 0, 0 };
+	const struct ieee80211_hdr *h = (const void *)skb->data;
+
+	if (skb->len < 26 || !ieee80211_is_data_qos(h->frame_control))
+		return 5;
+	return map[ieee80211_get_tid((struct ieee80211_hdr *)h) & 7];
+}
+
+static void zt_v_txe_done(struct urb *urb)
+{
+	struct zt_txe *e = urb->context;
+	struct zt_dev *z = e->z;
+	unsigned long fl;
+	int i, n = e->n;
+
+	for (i = 0; i < n; i++) {
+		if (urb->status) {
+			z->tx_dropped++;
+			zt_v_free(z, z->hw, e->skb[i]);
+		} else {
+			z->tx_path_frames++;
+			zt_tx_report_status(z, z->hw, e->skb[i], true);
+		}
+		e->skb[i] = NULL;
+	}
+	if (urb->status && urb->status != -ENOENT && urb->status != -ECONNRESET &&
+	    urb->status != -ESHUTDOWN)
+		z->txe_err++;
+	e->n = 0;
+	e->off = 0;
+	spin_lock_irqsave(&z->txe_lock, fl);
+	set_bit(e->idx, &z->txe_free);
+	if (atomic_sub_return(n, &z->txe_inflight) <= ZT_TXE_WAKE && z->txe_stopped) {
+		z->txe_stopped = false;
+		ieee80211_wake_queues(z->hw);
+	}
+	spin_unlock_irqrestore(&z->txe_lock, fl);
+	wake_up(&z->txe_wait);
+}
+
+static void zt_v_txe_flush(struct zt_dev *z)
+{
+	struct zt_txe *e = z->txe_cur;
+	int ret;
+
+	if (!e)
+		return;
+	z->txe_cur = NULL;
+	if (!e->n) {
+		set_bit(e->idx, &z->txe_free);
+		return;
+	}
+	usb_fill_bulk_urb(e->urb, z->udev, usb_sndbulkpipe(z->udev, (u8)tx_ep),
+			  e->buf, e->off, zt_v_txe_done, e);
+	e->urb->transfer_flags |= URB_ZERO_PACKET;
+	usb_anchor_urb(e->urb, &z->txe_anchor);
+	z->txe_xfers++;
+	if (e->n > 1)
+		z->txe_multi++;
+	ret = usb_submit_urb(e->urb, GFP_KERNEL);
+	if (ret) {
+		usb_unanchor_urb(e->urb);
+		e->urb->status = ret;
+		zt_v_txe_done(e->urb);
+	}
+}
+
+static struct zt_txe *zt_v_txe_get(struct zt_dev *z)
+{
+	int i;
+
+	for (;;) {
+		i = find_first_bit(&z->txe_free, ZT_TXE_N);
+		if (i < ZT_TXE_N && test_and_clear_bit(i, &z->txe_free))
+			return &z->txe[i];
+		if (!READ_ONCE(z->alive))
+			return NULL;
+		wait_event_timeout(z->txe_wait,
+				   find_first_bit(&z->txe_free, ZT_TXE_N) < ZT_TXE_N ||
+				   !READ_ONCE(z->alive), HZ);
+	}
+}
+
+/* FUN_14003120c: append one txu (caller holds z->lock; tx_work context) */
+static int zt_v_txe_add(struct zt_dev *z, struct sk_buff *skb)
+{
+	struct zt_txmeta *m = ZT_TXM(skb);
+	int ulen = 8 + TX_DESC_LEN + skb->len, step = round_up(ulen + m->icv, 8);
+	u8 q = zt_v_usbq(skb);
+	struct zt_txe *e = z->txe_cur;
+	unsigned long fl;
+	int at, ret;
+
+	if (e && e->n && (e->off + ulen + 16 >= ZT_TXE_LIMIT || q != e->q || q > 3))
+		zt_v_txe_flush(z);
+	e = z->txe_cur;
+	if (!e) {
+		e = zt_v_txe_get(z);
+		if (!e)
+			return -ENODEV;
+		e->n = 0;
+		e->off = 0;
+		e->q = q;
+		z->txe_cur = e;
+	}
+	at = e->n ? e->off + 16 : 0;
+	if (at + step > ZT_TXE_BUF)
+		return -EMSGSIZE;
+	if (at > e->off)
+		memset(e->buf + e->off, 0, at - e->off);
+	z->tx_meta = m;
+	ret = zt_tx_build(z, e->buf, ZT_TXE_BUF, at, skb->data, skb->len, 0, true);
+	z->tx_meta = NULL;
+	if (ret < 0)
+		return ret;
+	if (ret < at + step)
+		memset(e->buf + ret, 0, at + step - ret);
+	e->skb[e->n++] = skb;
+	e->off = at + step;
+	z->txe_units++;
+	spin_lock_irqsave(&z->txe_lock, fl);
+	if (atomic_inc_return(&z->txe_inflight) >= ZT_TXE_STOP && !z->txe_stopped) {
+		z->txe_stopped = true;
+		ieee80211_stop_queues(z->hw);
+	}
+	spin_unlock_irqrestore(&z->txe_lock, fl);
+	if (e->off >= ZT_TXE_LIMIT - 0x58 || e->n == ZT_TXE_UNITS || q > 3 ||
+	    (e->buf[at + 8 + 0x0a] & 0x20))
+		zt_v_txe_flush(z);
+	return 0;
+}
+
+static int zt_v_txe_init(struct zt_dev *z)
+{
+	int i;
+
+	spin_lock_init(&z->txe_lock);
+	init_waitqueue_head(&z->txe_wait);
+	init_usb_anchor(&z->txe_anchor);
+	z->txe = kcalloc(ZT_TXE_N, sizeof(*z->txe), GFP_KERNEL);
+	if (!z->txe)
+		return -ENOMEM;
+	for (i = 0; i < ZT_TXE_N; i++) {
+		struct zt_txe *e = &z->txe[i];
+
+		e->z = z;
+		e->idx = i;
+		e->urb = usb_alloc_urb(0, GFP_KERNEL);
+		e->buf = kmalloc(ZT_TXE_BUF, GFP_KERNEL);
+		if (!e->urb || !e->buf)
+			return -ENOMEM;
+		set_bit(i, &z->txe_free);
+	}
+	return 0;
+}
+
+static void zt_v_txe_kill(struct zt_dev *z)
+{
+	if (z->txe)
+		usb_kill_anchored_urbs(&z->txe_anchor);
+}
+
+static void zt_v_txe_free(struct zt_dev *z)
+{
+	int i;
+
+	if (!z->txe)
+		return;
+	for (i = 0; i < ZT_TXE_N; i++) {
+		usb_free_urb(z->txe[i].urb);
+		kfree(z->txe[i].buf);
+	}
+	kfree(z->txe);
+	z->txe = NULL;
+}
+
+static void zt_v_txe_flush_l(struct zt_dev *z)
+{
+	if (!z->txe_cur)
+		return;
+	mutex_lock(&z->lock);
+	zt_v_txe_flush(z);
+	mutex_unlock(&z->lock);
+}
+
 static void zt_tx_one(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff *skb,
 		      bool legacy)
+{
+	if (vendor_ctl && v_async && z->txe && ZT_TXM_OK(skb)) {
+		int r;
+
+		mutex_lock(&z->lock);
+		r = zt_v_txe_add(z, skb);
+		mutex_unlock(&z->lock);
+		if (r) {
+			z->tx_dropped++;
+			zt_v_free(z, hw, skb);
+		}
+		return;
+	}
+	zt_tx_one_sync(z, hw, skb, legacy);
+}
+
+static void zt_tx_one_sync(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff *skb,
+			   bool legacy)
 {
 	int ret;
 
@@ -4722,6 +5115,7 @@ static void zt_tx_work(struct work_struct *w)
 				 z->tx_agg_xfers, z->tx_agg_multi, n,
 				 z->txq_wakes, ++z->txq_works,
 				 z->agg_pred_hits, z->agg_pred_last_us);
+		zt_v_txe_flush_l(z);		/* comp queue drained */
 		if (!n)
 			return;
 		for (i = 0; i < n; i++) {
@@ -4823,6 +5217,7 @@ static void zt_tx_work(struct work_struct *w)
 			}
 			ieee80211_txq_schedule_end(z->hw, ac);
 		}
+		zt_v_txe_flush_l(z);
 	}
 }
 
@@ -5175,11 +5570,94 @@ static int zt_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  * TX_STOP_CONT 之后调 `ieee80211_stop_tx_ba_cb_irqsafe()`；FLUSH 不需要回调。
  * RX 方向：返回 -EOPNOTSUPP 拒绝下行 BA（见 RX_START 分支内的判别实验注释）。
  */
+static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
+		    u8 *resp, u16 rmax, u16 *rlen);
+
+/* FUN_14001ee4c MM 0x28 { sta_idx; type 0 TX / 1 RX; tid; le16 bufsz; le16 ssn } -> CFM { status } */
+static int zt_v_ba_add(struct zt_dev *z, u8 sta, u8 type, u8 tid, u16 bufsz, u16 ssn, u8 *st)
+{
+	u8 b[7] = { sta, type, tid };
+
+	put_unaligned_le16(bufsz, b + 3);
+	put_unaligned_le16(ssn, b + 5);
+	*st = 0xff;
+	return zt_v_msg(z, 0x0028, b, 7, true, st, 1, NULL);
+}
+
+/* FUN_14001ef2c MM 0x2a { sta_idx; 0; tid } -> CFM { status: 2 DELETED, 3 DOESNT_EXIST } */
+static int zt_v_ba_del(struct zt_dev *z, u8 sta, u8 tid, u8 *st)
+{
+	u8 b[3] = { sta, 0, tid };
+
+	*st = 0xff;
+	return zt_v_msg(z, 0x002a, b, 3, true, st, 1, NULL);
+}
+
+/*
+ * rwnx_ops_ampdu_action, FUN_1400025e0. TX BA_ADD goes out at TX_OPERATIONAL with
+ * the negotiated buf_size and the ssn kept from TX_START (which sends nothing);
+ * RX_START registers the RX agreement (BA_ADD type 1) and always succeeds --
+ * reordering is mac80211's (SUPPORTS_REORDERING_BUFFER not set); RX_STOP sends
+ * nothing; TX stops send BA_DEL and call stop_tx_ba_cb for all but FLUSH.
+ */
+static int zt_v_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+				 struct ieee80211_ampdu_params *p)
+{
+	struct zt_dev *z = zt_from_hw(hw);
+	struct zt_sta *zs = zt_sta(p->sta);
+	u8 st;
+	int ret = 0;
+
+	if (!zs->valid)
+		return -EINVAL;
+	switch (p->action) {
+	case IEEE80211_AMPDU_RX_START:
+		mutex_lock(&z->lock);
+		if (zt_v_ba_add(z, zs->sta_idx, 1, p->tid, p->buf_size, p->ssn, &st))
+			dev_warn(&z->intf->dev, "ba_add rx: send failed\n");
+		mutex_unlock(&z->lock);
+		z->ba_rx_start++;
+		return 0;
+	case IEEE80211_AMPDU_RX_STOP:
+		z->ba_rx_stop++;
+		return 0;
+	case IEEE80211_AMPDU_TX_START:
+		zs->ba_ssn[p->tid] = p->ssn;
+		ieee80211_start_tx_ba_cb_irqsafe(vif, p->sta->addr, p->tid);
+		return 0;
+	case IEEE80211_AMPDU_TX_STOP_CONT:
+	case IEEE80211_AMPDU_TX_STOP_FLUSH:
+	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+		mutex_lock(&z->lock);
+		if (zt_v_ba_del(z, zs->sta_idx, p->tid, &st) || (st != 2 && st != 3)) {
+			dev_warn(&z->intf->dev, "ba_del Status Error %u\n", st);
+			ret = -EIO;
+		}
+		mutex_unlock(&z->lock);
+		clear_bit(p->tid, &zs->ba_tried);
+		if (p->action != IEEE80211_AMPDU_TX_STOP_FLUSH)
+			ieee80211_stop_tx_ba_cb_irqsafe(vif, p->sta->addr, p->tid);
+		return ret;
+	case IEEE80211_AMPDU_TX_OPERATIONAL:
+		mutex_lock(&z->lock);
+		ret = zt_v_ba_add(z, zs->sta_idx, 0, p->tid, p->buf_size, zs->ba_ssn[p->tid], &st);
+		mutex_unlock(&z->lock);
+		dev_info(&z->intf->dev, "ba_add tx: sta %u tid %u bufsz %u ssn %u -> %u\n",
+			 zs->sta_idx, p->tid, p->buf_size, zs->ba_ssn[p->tid], st);
+		return (ret || st) ? -EIO : 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static int zt_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			       struct ieee80211_ampdu_params *params)
 {
 	struct zt_dev *z = zt_from_hw(hw);
 	struct ieee80211_sta *sta = params->sta;
+
+	if (vendor_ctl)
+		return zt_v_mac_ampdu_action(hw, vif, params);
 
 	switch (params->action) {
 	case IEEE80211_AMPDU_TX_START:
@@ -5335,10 +5813,17 @@ static int zt_v_bss_color(struct zt_dev *z, u8 vif, u8 color, bool enabled, bool
 	return zt_v_msg(z, 0x005a, b, 5, true, NULL, 0, NULL);
 }
 
-/* FUN_14002021c MM 0x106 { vif; sta_idx; 1; bw; 0; 0 }, non-blocking */
+/* FUN_14002021c MM 0x106 { vif; sta_idx; changed; bw; nss; 0 }, non-blocking */
 static int zt_v_sta_rc_update(struct zt_dev *z, u8 vif, u8 sta_idx, u8 bw)
 {
 	u8 b[6] = { vif, sta_idx, 1, bw, 0, 0 };
+
+	return zt_v_msg(z, 0x0106, b, 6, false, NULL, 0, NULL);
+}
+
+static int zt_v_sta_rc_update2(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed, u8 bw, u8 nss)
+{
+	u8 b[6] = { vif, sta_idx, changed, bw, nss, 0 };
 
 	return zt_v_msg(z, 0x0106, b, 6, false, NULL, 0, NULL);
 }
@@ -5975,6 +6460,8 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.set_key = zt_mac_set_key,
 	.sta_add = zt_v_mac_sta_add,
 	.sta_remove = zt_v_mac_sta_remove,
+	.sta_rc_update = zt_v_mac_sta_rc_update,
+	.set_rts_threshold = zt_v_mac_set_rts,
 	.set_tim = zt_v_mac_set_tim,
 	.conf_tx = zt_v_mac_conf_tx,
 	/* 单信道 STA 场景：用 mac80211 提供的 chanctx 模拟实现 */
@@ -6005,6 +6492,13 @@ static void zt_mac_register(struct zt_dev *z)
 	 * 结果是 iw scan 里完全没有 "signal:" 行（实测过）。
 	 */
 	ieee80211_hw_set(hw, SIGNAL_DBM);
+	if (vendor_ctl) {		/* "ztop_none_rc": firmware LMAC picks the rates */
+		ieee80211_hw_set(hw, HAS_RATE_CONTROL);
+		/* FUN_140003f60: aggregation always on, 64-subframe windows (descinfo +0xa/+0xe) */
+		ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+		hw->max_rx_aggregation_subframes = 64;
+		hw->max_tx_aggregation_subframes = 64;
+	}
 	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MONITOR);
 	if (vendor_ctl)
@@ -6126,6 +6620,8 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	INIT_DELAYED_WORK(&z->hb_work, zt_hb_work);
 	INIT_WORK(&z->scan_work, zt_scan_work);
 	INIT_WORK(&z->tx_work, zt_tx_work);
+	INIT_WORK(&z->ba_work, zt_v_ba_work);
+	spin_lock_init(&z->ba_lock);
 	INIT_WORK(&z->tim_work, zt_v_tim_work);
 	spin_lock_init(&z->tim_lock);
 	INIT_WORK(&z->bcn_work, zt_v_bcn_work);
@@ -6172,6 +6668,11 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	if (!z->tx || !z->pl || !z->rx || !z->txd) {
 		ret = -ENOMEM;
 		goto err;
+	}
+	if (vendor_ctl && v_async) {
+		ret = zt_v_txe_init(z);
+		if (ret)
+			goto err;
 	}
 	ret = kfifo_alloc(&z->rx_fifo, RX_FIFO_SIZE, GFP_KERNEL);
 	if (ret)
@@ -6238,6 +6739,7 @@ err_kfifo:
 	kfifo_free(&z->rx_fifo);
 err:
 	kfree(z->tx);
+	zt_v_txe_free(z);
 	kfree(z->txd);
 	kfree(z->pl);
 	kfree(z->rx);
@@ -6263,7 +6765,11 @@ static void zt_disconnect(struct usb_interface *intf)
 	WRITE_ONCE(z->alive, false);
 	z->scan_aborted = true;
 	cancel_work_sync(&z->scan_work);	/* 扫描可能正在切信道，先等它退出 */
+	if (z->txe)
+		wake_up_all(&z->txe_wait);	/* zt_v_txe_get sees !alive */
 	cancel_work_sync(&z->tx_work);		/* 在途 TX 提交也要收尾 */
+	zt_v_txe_kill(z);
+	cancel_work_sync(&z->ba_work);
 	skb_queue_purge(&z->txq);
 	spin_lock_irq(&z->txq_lock);
 	z->txq_n = 0;
@@ -6287,6 +6793,7 @@ static void zt_disconnect(struct usb_interface *intf)
 		return;
 	}
 	kfifo_free(&z->rx_fifo);
+	zt_v_txe_free(z);
 	kfree(z->tx);
 	kfree(z->txd);
 	kfree(z->pl);
