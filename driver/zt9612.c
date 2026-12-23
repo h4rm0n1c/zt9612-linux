@@ -626,6 +626,10 @@ struct zt_dev {
 	u32			tbtt_cnt, ackrep_cnt, bcn_cnt, rx_multi;
 	u32			rrm_cnt;		/* 0x0601 per-station statistics seen */
 	u16			tx_rate_cfg[10];	/* 0x0601 current TX rate per fw sta_idx */
+	/* 0x020c channel survey, cumulative per channel (ms) */
+	spinlock_t		surv_lock;
+	struct { u16 freq; s8 noise; u64 time, busy; } surv[64];
+	u32			surv_cnt;
 	unsigned long		tx_rate_when[10];
 	u32			rx_v_drop[4];
 	u32			rx_bcn_ours;
@@ -812,6 +816,7 @@ static void zt_v_bcn_work(struct work_struct *w);
 static void zt_v_bcn_arm(struct zt_dev *z, bool on);
 static void zt_v_bcn_drain(struct zt_dev *z, struct ieee80211_vif *vif);
 static void zt_v_rrm_stat(struct zt_dev *z, const u8 *p, int len);
+static void zt_v_survey(struct zt_dev *z, const u8 *p, int len);
 static enum hrtimer_restart zt_v_bcn_timer(struct hrtimer *t);
 
 /*
@@ -2464,6 +2469,9 @@ MODULE_PARM_DESC(ack_rep, "request firmware ACK reports (0x0211) for non-aggrega
 static int scan_end = 1;
 module_param(scan_end, int, 0644);
 MODULE_PARM_DESC(scan_end, "send SCAN_STATE 0x0104{0} after a scan / the pre-TX sequence, as the vendor's sw_scan_complete does (default 1); fw beacons stop while it is 1");
+static int survey = 1;
+module_param(survey, int, 0644);
+MODULE_PARM_DESC(survey, "channel survey from the fw 0x020c reports (iw survey dump, hostapd ACS); also returns to the operating channel before SCAN_STATE 0 so the last scanned channel is reported");
 static int rx_urbs = 16;
 module_param(rx_urbs, int, 0444);
 MODULE_PARM_DESC(rx_urbs, "bulk-IN reads kept in flight (vendor pool 0x180; default 16, max 64)");
@@ -3750,6 +3758,10 @@ static void zt_rx_complete(struct urb *urb)
 					IEEE80211_IFACE_ITER_NORMAL, zt_v_bcn_loss_iter, &bl);
 				goto resubmit;
 			}
+			if (mid == 0x020c) {
+				zt_v_survey(z, rxb + 16, len - 16);
+				goto resubmit;
+			}
 			if (mid == 0x0601) {
 				zt_v_rrm_stat(z, rxb + 16, len - 16);
 				goto resubmit;
@@ -4441,6 +4453,84 @@ static int zt_v_mac_set_rts(struct ieee80211_hw *hw, int radio_idx, u32 value)
  * u16 rate_config; u32 0}, rate_config being what rate control is using now.
  * The Windows driver reads the same layout (as its 0x0423, FUN_140015240).
  */
+/*
+ * 0x020c, sent by the SET_CHANNEL handler (0x610da2ce -> 0x610db532) while SCAN_STATE
+ * is 1, for the channel being left. 11 bytes: u16 prim20 MHz (the fw's copy of the
+ * SET_CHANNEL body, 0x610fe714+2), s8 noise dBm (PHY 0x26c0b228, polled up to 10
+ * times, 0 = none), u32 ms on the channel (TSF 0x26b00120 delta / 1000), u32 CCA
+ * busy ms (0x26b00220 / 1000, then cleared). The first change after SCAN_STATE is
+ * set only primes the timer.
+ */
+static void zt_v_survey(struct zt_dev *z, const u8 *p, int len)
+{
+	u16 f;
+	unsigned long fl;
+	int i, slot = -1;
+
+	if (!survey || len < 11)
+		return;
+	f = get_unaligned_le16(p);
+	spin_lock_irqsave(&z->surv_lock, fl);
+	for (i = 0; i < ARRAY_SIZE(z->surv); i++) {
+		if (z->surv[i].freq == f) {
+			slot = i;
+			break;
+		}
+		if (!z->surv[i].freq && slot < 0)
+			slot = i;
+	}
+	if (slot >= 0) {
+		z->surv[slot].freq = f;
+		if ((s8)p[2])
+			z->surv[slot].noise = (s8)p[2];
+		z->surv[slot].time += get_unaligned_le32(p + 3);
+		z->surv[slot].busy += get_unaligned_le32(p + 7);
+		z->surv_cnt++;
+	}
+	spin_unlock_irqrestore(&z->surv_lock, fl);
+}
+
+static int zt_v_mac_get_survey(struct ieee80211_hw *hw, int idx,
+			       struct survey_info *survey)
+{
+	struct zt_dev *z = *(struct zt_dev **)hw->priv;
+	struct ieee80211_channel *ch = NULL;
+	unsigned long fl;
+	int b, i;
+
+	for (b = 0; b < NUM_NL80211_BANDS; b++) {
+		struct ieee80211_supported_band *sb = hw->wiphy->bands[b];
+
+		if (!sb)
+			continue;
+		if (idx < sb->n_channels) {
+			ch = &sb->channels[idx];
+			break;
+		}
+		idx -= sb->n_channels;
+	}
+	if (!ch)
+		return -ENOENT;
+	survey->channel = ch;
+	if (hw->conf.chandef.chan == ch)
+		survey->filled |= SURVEY_INFO_IN_USE;
+	spin_lock_irqsave(&z->surv_lock, fl);
+	for (i = 0; i < ARRAY_SIZE(z->surv); i++) {
+		if (z->surv[i].freq != ch->center_freq)
+			continue;
+		survey->time = z->surv[i].time;
+		survey->time_busy = z->surv[i].busy;
+		survey->filled |= SURVEY_INFO_TIME | SURVEY_INFO_TIME_BUSY;
+		if (z->surv[i].noise) {
+			survey->noise = z->surv[i].noise;
+			survey->filled |= SURVEY_INFO_NOISE_DBM;
+		}
+		break;
+	}
+	spin_unlock_irqrestore(&z->surv_lock, fl);
+	return 0;
+}
+
 static void zt_v_rrm_stat(struct zt_dev *z, const u8 *p, int len)
 {
 	int i, n = len >= 1 ? p[0] : 0;
@@ -5602,6 +5692,10 @@ static void zt_scan_work(struct work_struct *w)
 		msleep(ZT_SCAN_DWELL_MS);
 	}
 	done = !aborted;
+	/* back to the operating channel while SCAN_STATE is still 1, so the fw
+	 * reports the last scanned channel too (mac80211's own retune comes later) */
+	if (survey && READ_ONCE(z->alive) && z->hw && z->hw->conf.chandef.chan)
+		zt_set_chandef(z, &z->hw->conf.chandef);
 	if (done) {
 		u8 v = 1;
 
@@ -6612,6 +6706,7 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.sta_remove = zt_v_mac_sta_remove,
 	.sta_rc_update = zt_v_mac_sta_rc_update,
 	.sta_statistics = zt_v_mac_sta_statistics,
+	.get_survey = zt_v_mac_get_survey,
 	.set_rts_threshold = zt_v_mac_set_rts,
 	.set_tim = zt_v_mac_set_tim,
 	.conf_tx = zt_v_mac_conf_tx,
@@ -6775,6 +6870,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	spin_lock_init(&z->ba_lock);
 	INIT_WORK(&z->tim_work, zt_v_tim_work);
 	spin_lock_init(&z->tim_lock);
+	spin_lock_init(&z->surv_lock);
 	INIT_WORK(&z->bcn_work, zt_v_bcn_work);
 	hrtimer_init(&z->bcn_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	z->bcn_timer.function = zt_v_bcn_timer;
