@@ -744,10 +744,68 @@ struct zt_dev {
 	unsigned long		txq_works;	/* r34: tx_work 实际运行次数 */
 
 	struct mutex		lock;
+	u32			rx_filter;	/* MM_SET_FILTER value, rwnx_send_set_filter formula */
+	u32			rx_filter_or;	/* debugfs rx_filter_or: extra NXMAC bits (experiments) */
+	unsigned int		fif_last;
+	u8			fw_vif_type;	/* firmware VIF type of instance fw_vif_inst (0 = STA) */
+	u8			fw_vif_inst;
+	bool			fw_vif_valid;
 };
 
 static void zt_note_msg(struct zt_dev *z, const u8 *frame, int len);
 static int zt_scan_setup(struct zt_dev *z);
+
+/*
+ * MAC RX filter (MM_SET_FILTER_REQ 0x000e, u32), as the vendor Windows driver
+ * computes it in rwnx_send_set_filter (usbwifi_ndis650.sys FUN_140006790).
+ * Bit names from the RivieraWaves NXMAC rx control register (rwnx
+ * RWNX_MAC80211_NOT_CHANGEABLE macro + the per-flag mapping below).
+ */
+#define NXMAC_ACCEPT_MULTICAST		BIT(2)
+#define NXMAC_ACCEPT_BROADCAST		BIT(3)
+#define NXMAC_ACCEPT_OTHER_BSSID	BIT(4)
+#define NXMAC_ACCEPT_ERROR_FRAMES	BIT(5)
+#define NXMAC_ACCEPT_MY_UNICAST		BIT(7)
+#define NXMAC_ACCEPT_PROBE_REQ		BIT(8)
+#define NXMAC_ACCEPT_PROBE_RESP		BIT(9)
+#define NXMAC_ACCEPT_BEACON		BIT(10)
+#define NXMAC_ACCEPT_ALL_BEACON		BIT(13)
+#define NXMAC_ACCEPT_OTHER_MGMT		BIT(15)
+#define NXMAC_ACCEPT_BA			BIT(17)
+#define NXMAC_ACCEPT_PS_POLL		BIT(18)
+#define NXMAC_ACCEPT_CONTROL		0x00fb0000	/* BAR BA RTS CTS ACK CF-END other-ctl */
+#define NXMAC_ACCEPT_DATA		BIT(24)
+#define NXMAC_ACCEPT_Q_DATA		BIT(26)
+#define NXMAC_ACCEPT_QOS_NULL		BIT(28)
+#define ZT_RX_FILTER_FIXED						\
+	(NXMAC_ACCEPT_QOS_NULL | NXMAC_ACCEPT_Q_DATA | NXMAC_ACCEPT_DATA |	\
+	 NXMAC_ACCEPT_OTHER_MGMT | NXMAC_ACCEPT_MY_UNICAST |		\
+	 NXMAC_ACCEPT_BROADCAST | NXMAC_ACCEPT_BEACON | NXMAC_ACCEPT_PROBE_RESP)	/* 0x15008688 */
+#define ZT_SUPPORTED_FILTERS						\
+	(FIF_ALLMULTI | FIF_FCSFAIL | FIF_PLCPFAIL | FIF_BCN_PRBRESP_PROMISC |	\
+	 FIF_CONTROL | FIF_OTHER_BSS | FIF_PSPOLL | FIF_PROBE_REQ)
+
+static u32 zt_rx_filter(unsigned int fif)
+{
+	u32 f = ZT_RX_FILTER_FIXED;
+
+	if (fif & FIF_ALLMULTI)
+		f |= NXMAC_ACCEPT_MULTICAST;
+	if (fif & (FIF_FCSFAIL | FIF_PLCPFAIL))
+		f |= NXMAC_ACCEPT_ERROR_FRAMES;
+	if (fif & (FIF_BCN_PRBRESP_PROMISC | FIF_OTHER_BSS))
+		f |= NXMAC_ACCEPT_OTHER_BSSID;
+	if (fif & FIF_CONTROL)
+		f |= NXMAC_ACCEPT_CONTROL;
+	if (fif & FIF_PSPOLL)
+		f |= NXMAC_ACCEPT_PS_POLL;
+	if (fif & FIF_PROBE_REQ)
+		f |= NXMAC_ACCEPT_PROBE_REQ | NXMAC_ACCEPT_ALL_BEACON;
+	/* Windows adds BA when the hw advertises AMPDU_AGGREGATION, which the
+	 * vendor driver always does; the vendor capture (0x15028688/698) has it. */
+	f |= NXMAC_ACCEPT_BA;
+	return f;
+}
 
 /* ------------------------------------------------------------------ 閸╄櫣顢?*/
 
@@ -1801,9 +1859,15 @@ static int zt_run_init(struct zt_dev *z)
 	    rlen < 2) {
 		dev_warn(&z->intf->dev, "MM_ADD_IF 无 CFM\n");
 	} else {
-		/* mm_add_if_cfm = { u8 status; u8 inst_nbr; } */
+		/* ztop add_if CFM = { u8 inst_nbr; u8 status; } — the vendor
+		 * FUN_14001ed2c swaps them into rwnx's { status, inst_nbr } */
 		dev_info(&z->intf->dev, "MM_ADD_IF_CFM: status=%u inst_nbr=%u\n",
-			 resp[0], resp[1]);
+			 resp[1], resp[0]);
+		if (resp[1] == 0) {
+			z->fw_vif_type = 0;
+			z->fw_vif_inst = resp[0];
+			z->fw_vif_valid = true;
+		}
 	}
 	zt_cmd(z, 0x0020, &slottime, 1, 0x0021, 3000, NULL, NULL);
 
@@ -2060,6 +2124,52 @@ static const struct file_operations zt_dbg_tx_fops = {
 	.llseek = noop_llseek,
 };
 
+static int zt_send_filter(struct zt_dev *z)	/* call with z->lock held */
+{
+	u8 p[4];
+
+	z->rx_filter = zt_rx_filter(z->fif_last) | z->rx_filter_or;
+	put_unaligned_le32(z->rx_filter, p);
+	return zt_cmd_fifo(z, 0x000e, p, 4, 0x000f, 1000);
+}
+
+static ssize_t zt_dbg_filter_read(struct file *f, char __user *ubuf, size_t count,
+				  loff_t *ppos)
+{
+	struct zt_dev *z = f->private_data;
+	char b[64];
+	int n = scnprintf(b, sizeof(b), "filter %#010x or %#010x fif %#x\n",
+			  z->rx_filter, z->rx_filter_or, z->fif_last);
+
+	return simple_read_from_buffer(ubuf, count, ppos, b, n);
+}
+
+static ssize_t zt_dbg_filter_write(struct file *f, const char __user *ubuf, size_t count,
+				   loff_t *ppos)
+{
+	struct zt_dev *z = f->private_data;
+	u32 v;
+	int ret = kstrtou32_from_user(ubuf, count, 0, &v);
+
+	if (ret)
+		return ret;
+	mutex_lock(&z->lock);
+	z->rx_filter_or = v;
+	ret = READ_ONCE(z->alive) ? zt_send_filter(z) : 0;
+	mutex_unlock(&z->lock);
+	dev_info(&z->intf->dev, "rx filter -> %#010x (or %#010x)%s\n", z->rx_filter, v,
+		 ret ? " no CFM" : "");
+	return ret ? ret : count;
+}
+
+static const struct file_operations zt_dbg_filter_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = zt_dbg_filter_read,
+	.write = zt_dbg_filter_write,
+	.llseek = default_llseek,
+};
+
 static struct dentry *zt_dbg_root;
 
 static void zt_dbg_init(struct zt_dev *z)
@@ -2069,6 +2179,7 @@ static void zt_dbg_init(struct zt_dev *z)
 	if (IS_ERR_OR_NULL(zt_dbg_root))
 		return;
 	debugfs_create_file("tx_raw", 0200, zt_dbg_root, z, &zt_dbg_tx_fops);
+	debugfs_create_file("rx_filter_or", 0600, zt_dbg_root, z, &zt_dbg_filter_fops);
 	debugfs_create_u32("tx_frames", 0400, zt_dbg_root, (u32 *)&z->tx_frames);
 	/* r34：TXQ 唤醒链路计数（wake 回调次数 / tx_work 运行次数） */
 	debugfs_create_ulong("txq_wakes", 0400, zt_dbg_root, &z->txq_wakes);
@@ -3479,13 +3590,58 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 	dev_info(&z->intf->dev, "mac80211: stop\n");
 }
 
+/* nl80211 iftype -> firmware VIF type, as the vendor ztop add_if
+ * (usbwifi_ndis650.sys FUN_14001ed2c): IBSS 1, AP 2, MESH 3, MONITOR 4, else STA 0. */
+static u8 zt_fw_vif_type(enum nl80211_iftype t)
+{
+	switch (t) {
+	case NL80211_IFTYPE_ADHOC:	return 1;
+	case NL80211_IFTYPE_AP:		return 2;
+	case NL80211_IFTYPE_MESH_POINT:	return 3;
+	case NL80211_IFTYPE_MONITOR:	return 4;
+	default:			return 0;
+	}
+}
+
 static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct zt_dev *z = zt_from_hw(hw);
+	u8 type = zt_fw_vif_type(vif->type);
+	u8 req[8], resp[64];
+	u16 rlen = 0;
+	int ret = 0;
 
 	dev_info(&z->intf->dev, "mac80211: add_interface type=%d addr=%pM\n",
 		 vif->type, vif->addr);
-	return 0;
+	if (!READ_ONCE(z->alive))
+		return 0;
+	mutex_lock(&z->lock);
+	if (z->fw_vif_valid && z->fw_vif_type == type)
+		goto out;		/* the vendor init's STA VIF serves the station */
+	if (z->fw_vif_valid) {
+		/* MM_REMOVE_IF_REQ 0x0008 { u8 inst_nbr } (FUN_14001f638) */
+		if (zt_cmd_fifo(z, 0x0008, &z->fw_vif_inst, 1, 0x0009, 1000))
+			dev_warn(&z->intf->dev, "MM_REMOVE_IF(%u): no CFM\n", z->fw_vif_inst);
+		z->fw_vif_valid = false;
+	}
+	/* MM_ADD_IF_REQ 0x0006 { u8 type; u8 mac[6]; u8 p2p } (packed, ztop path) */
+	req[0] = type;
+	memcpy(req + 1, vif->addr, 6);
+	req[7] = vif->p2p;
+	ret = zt_cmd_fifo_resp(z, 0x0006, req, 8, 0x0007, 1000, resp, &rlen);
+	if (ret || rlen < 2 || resp[1]) {
+		dev_warn(&z->intf->dev, "MM_ADD_IF type %u failed: ret %d rlen %u cfm %*ph\n",
+			 type, ret, rlen, min_t(int, rlen, 8), resp);
+		ret = -EIO;
+		goto out;
+	}
+	z->fw_vif_type = type;
+	z->fw_vif_inst = resp[0];
+	z->fw_vif_valid = true;
+	dev_info(&z->intf->dev, "fw vif: type %u inst %u\n", type, resp[0]);
+out:
+	mutex_unlock(&z->lock);
+	return ret;
 }
 
 static void zt_mac_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
@@ -3782,11 +3938,11 @@ static int zt_mac_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	struct zt_dev *z = zt_from_hw(hw);
 	u16 freq;
 
-	if (!(changed & IEEE80211_CONF_CHANGE_CHANNEL) || !hw->conf.chandef.chan)
-		return 0;
-	freq = hw->conf.chandef.chan->center_freq;
 	if (!READ_ONCE(z->alive))
 		return 0;
+	if (!(changed & IEEE80211_CONF_CHANGE_CHANNEL) || !hw->conf.chandef.chan)
+		goto idle;
+	freq = hw->conf.chandef.chan->center_freq;
 	mutex_lock(&z->lock);
 	/* 厂商在发第一帧之前会补一遍使能序列（SET_IDLE / 0x0104 / SET_FILTER），
 	 * 顺序是"使能序列 → SET_CHANNEL → TX"。扫描路径有自己的前置序列，
@@ -3798,6 +3954,19 @@ static int zt_mac_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	else
 		dev_info(&z->intf->dev, "config: 信道 -> %u MHz\n", freq);
 	mutex_unlock(&z->lock);
+idle:
+	/* rwnx_ops_config (Windows FUN_140001c20): IEEE80211_CONF_CHANGE_IDLE ->
+	 * rwnx_send_set_idle(conf.flags & IEEE80211_CONF_IDLE), after the channel. */
+	if (changed & IEEE80211_CONF_CHANGE_IDLE) {
+		u8 v = !!(hw->conf.flags & IEEE80211_CONF_IDLE);
+
+		mutex_lock(&z->lock);
+		if (zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000))
+			dev_warn(&z->intf->dev, "MM_SET_IDLE(%u): no CFM\n", v);
+		else
+			dev_info(&z->intf->dev, "config: idle -> %u\n", v);
+		mutex_unlock(&z->lock);
+	}
 	return 0;
 }
 
@@ -3843,8 +4012,20 @@ static void zt_mac_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *cont
 static void zt_mac_configure_filter(struct ieee80211_hw *hw, unsigned int changed_flags,
 				    unsigned int *total_flags, u64 multicast)
 {
-	/* M3.1: driver does no hardware filtering - let mac80211 filter in software */
-	*total_flags = 0;
+	struct zt_dev *z = zt_from_hw(hw);
+
+	*total_flags &= ZT_SUPPORTED_FILTERS;
+	mutex_lock(&z->lock);
+	z->fif_last = *total_flags;
+	z->rx_filter = zt_rx_filter(*total_flags) | z->rx_filter_or;
+	if (READ_ONCE(z->alive)) {
+		if (zt_send_filter(z))
+			dev_warn(&z->intf->dev, "MM_SET_FILTER %#010x: no CFM\n", z->rx_filter);
+		else
+			dev_info(&z->intf->dev, "rx filter fif=%#x -> %#010x\n",
+				 *total_flags, z->rx_filter);
+	}
+	mutex_unlock(&z->lock);
 }
 
 /* M3.3：关联状态观测（认证/关联是否走通，先看 bss_info 回调） */
@@ -3881,9 +4062,11 @@ static void zt_mac_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vi
  */
 static int zt_scan_setup(struct zt_dev *z)
 {
-	static const u8 f1[4] = { 0x98, 0x86, 0x02, 0x15 };
-	static const u8 f2[4] = { 0x88, 0x86, 0x02, 0x15 };
+	u8 f1[4], f2[4];	/* vendor sequence: scan-promiscuous, then the current filter */
 	u8 v;
+
+	put_unaligned_le32(z->rx_filter | NXMAC_ACCEPT_OTHER_BSSID, f1);
+	put_unaligned_le32(z->rx_filter, f2);
 
 	v = 0;
 	if (zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000))
@@ -4161,7 +4344,8 @@ static void zt_mac_register(struct zt_dev *z)
 	 * 结果是 iw scan 里完全没有 "signal:" 行（实测过）。
 	 */
 	ieee80211_hw_set(hw, SIGNAL_DBM);
-	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
+	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MONITOR);
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &zt_band_2ghz;
 	hw->wiphy->bands[NL80211_BAND_5GHZ] = &zt_band_5ghz;
 	if (ht_cap_enable) {
@@ -4260,6 +4444,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		return -ENOMEM;
 	}
 	mutex_init(&z->lock);
+	z->rx_filter = zt_rx_filter(0);
 	init_waitqueue_head(&z->rx_wait);
 	init_completion(&z->rx_done);
 	init_completion(&z->ntf_done);
