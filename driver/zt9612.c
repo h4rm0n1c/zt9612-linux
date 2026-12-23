@@ -17,12 +17,10 @@
 #include <linux/usb.h>
 #include <linux/firmware.h>
 #include <linux/delay.h>
-#include <linux/miscdevice.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/debugfs.h>
 #include <linux/kfifo.h>
-#include <linux/poll.h>
 #include <linux/wait.h>
 #include <linux/completion.h>
 #include <linux/workqueue.h>
@@ -31,6 +29,10 @@
 #include <linux/etherdevice.h>
 #include <linux/unaligned.h>
 #include <net/mac80211.h>
+#ifdef ZT9612_DEBUG
+#include <linux/miscdevice.h>
+#include <linux/poll.h>
+#endif
 
 #define DRV_NAME	"zt9612"
 
@@ -61,17 +63,6 @@
  */
 #define ZT_TX_BUF_SIZE	2048		/* TX 缓冲（z->tx / z->txd） */
 #define ZT_TX_MAX_FRAME	(ZT_TX_BUF_SIZE - TX_DESC_LEN - 8)
-/*
- * r39：调试通道（`ZT_IOC_TXRAW` / debugfs `tx_raw` / `/dev/zt9612` 的 `write()`）
- * 单次可发的字节上限，**独立于**数据面的 `ZT_TX_BUF_SIZE`。
- *
- * 动机：这两个通道原本共用一个 2048 的上限，于是**无法逐字节回放**我们自己或厂商的
- * 多单元 bulk（我们的致命形态是 3192 字节、厂商抓包里是 3200/4808 字节）。
- * r39 实测：2048 以内能发出的多单元样本（我们的复刻 1888、厂商实抓 1888）**都不触发**
- * 固件断言 ⇒ 必须能发 >2048 的形态才能继续判别。上限取 8192 = 厂商驱动的
- * `tx_agg_max_len`（也是固件侧的安全上限，见文件头注释）。
- */
-#define ZT_TXRAW_MAX	8192
 /* tx_work: next_txq() rounds per access category and pass */
 #define ZT_TXQ_MAX_ROUNDS	128
 /*
@@ -177,9 +168,13 @@ struct zt_dev {
 
 	/* MM_SET_FILTER value, rwnx_send_set_filter formula */
 	u32			rx_filter;
-	u32			rx_filter_or;	/* debugfs rx_filter_or: extra NXMAC bits */
 	unsigned int		fif_last;
+#ifdef ZT9612_DEBUG
+	u32			rx_filter_or;	/* debugfs rx_filter_or: extra NXMAC bits */
 	u32			desc_dump;	/* debugfs: hex-dump the next N RX descriptors */
+	struct miscdevice	misc;
+	bool			misc_ok;
+#endif
 
 	/* firmware VIF created by add_interface */
 	u8			fw_vif_type;
@@ -239,9 +234,6 @@ struct zt_dev {
 	/* 0x020c channel survey, cumulative per channel (ms) */
 	spinlock_t		surv_lock;
 	struct { u16 freq; s8 noise; u64 time, busy; } surv[64];
-
-	struct miscdevice	misc;
-	bool			misc_ok;
 
 	/* statistics (debugfs) */
 	unsigned long		tx_frames;
@@ -317,6 +309,12 @@ static int zt_scan_setup(struct zt_dev *z);
 #define ZT_SUPPORTED_FILTERS						\
 	(FIF_ALLMULTI | FIF_BCN_PRBRESP_PROMISC |			\
 	 FIF_CONTROL | FIF_OTHER_BSS | FIF_PSPOLL | FIF_PROBE_REQ)
+
+#ifdef ZT9612_DEBUG
+#define ZT_RX_FILTER_OR(z)	((z)->rx_filter_or)
+#else
+#define ZT_RX_FILTER_OR(z)	0
+#endif
 
 static u32 zt_rx_filter(unsigned int fif)
 {
@@ -856,260 +854,15 @@ out:
 
 /* ------------------------------------------------------------------ TX 数据路径（M3.4） */
 
-/*
- * 调试通道（M3.4）：/dev/zt9612 上的 ioctl ZT_IOC_TXRAW
- * 用户态把"完整的 WLAN 帧"（含 8 字节头、不含补零）交进来，驱动原样发到 tx_ep。
- * 为什么不用 debugfs：本机 Secure Boot 打开时内核处于 lockdown=integrity，
- * lockdown 会拒绝写 debugfs（实测 EPERM），而 ioctl 路径不受影响。
- */
-struct zt_txraw_req {
-	__u32 len;
-	__u32 pad;
-	__u64 data;		/* 用户态缓冲区指针 */
-};
-
-#define ZT_IOC_TXRAW	_IOW('Z', 1, struct zt_txraw_req)
-
-static long zt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	struct zt_dev *z = file->private_data;
-	struct zt_txraw_req req;
-	u8 *buf;
-	int ret, sent = 0;
-
-	if (cmd != ZT_IOC_TXRAW)
-		return -ENOTTY;
-	if (!READ_ONCE(z->alive))
-		return -ENODEV;
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-		return -EFAULT;
-	if (req.len < 9 || req.len > ZT_TXRAW_MAX)
-		return -EINVAL;
-	buf = memdup_user((void __user *)(unsigned long)req.data, req.len);
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
-	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
-			   buf, (int)req.len, &sent, 1000);
-	kfree(buf);
-	if (ret) {
-		dev_warn(&z->intf->dev, "ioctl tx: bulk OUT 失败 (%d)\n", ret);
-		return ret;
-	}
-	z->tx_frames++;
-	return 0;
-}
-
-/*
- * 调试通道：/sys/kernel/debug/zt9612/tx_raw
- * 用户态把"完整的 WLAN 帧"（含 8 字节头，不含任何补零）写进来，驱动原样发到 tx_ep。
- * 目的：M3.4 期间可以在不重新编译/加载模块的前提下批量试描述符与时序。
- */
-static ssize_t zt_dbg_tx_write(struct file *f, const char __user *ubuf,
-			       size_t count, loff_t *ppos)
-{
-	struct zt_dev *z = f->private_data;
-	u8 *buf;
-	int ret, sent = 0;
-
-	if (!z || !READ_ONCE(z->alive))
-		return -ENODEV;
-	if (count < 9 || count > ZT_TXRAW_MAX)
-		return -EINVAL;
-	buf = memdup_user(ubuf, count);
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
-	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
-			   buf, (int)count, &sent, 1000);
-	kfree(buf);
-	if (ret) {
-		dev_warn(&z->intf->dev, "dbg tx: bulk OUT 失败 (%d)\n", ret);
-		return ret;
-	}
-	z->tx_frames++;
-	return count;
-}
-
-static const struct file_operations zt_dbg_tx_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = zt_dbg_tx_write,
-	.llseek = noop_llseek,
-};
-
 static int zt_send_filter(struct zt_dev *z)	/* call with z->lock held */
 {
 	u8 p[4];
 
-	z->rx_filter = zt_rx_filter(z->fif_last) | z->rx_filter_or;
+	z->rx_filter = zt_rx_filter(z->fif_last) | ZT_RX_FILTER_OR(z);
 	put_unaligned_le32(z->rx_filter, p);
 	return zt_cmd_fifo(z, 0x000e, p, 4, 0x000f, 1000);
 }
 
-static ssize_t zt_dbg_filter_read(struct file *f, char __user *ubuf, size_t count,
-				  loff_t *ppos)
-{
-	struct zt_dev *z = f->private_data;
-	char b[64];
-	int n = scnprintf(b, sizeof(b), "filter %#010x or %#010x fif %#x\n",
-			  z->rx_filter, z->rx_filter_or, z->fif_last);
-
-	return simple_read_from_buffer(ubuf, count, ppos, b, n);
-}
-
-static ssize_t zt_dbg_filter_write(struct file *f, const char __user *ubuf, size_t count,
-				   loff_t *ppos)
-{
-	struct zt_dev *z = f->private_data;
-	u32 v;
-	int ret = kstrtou32_from_user(ubuf, count, 0, &v);
-
-	if (ret)
-		return ret;
-	mutex_lock(&z->lock);
-	z->rx_filter_or = v;
-	ret = READ_ONCE(z->alive) ? zt_send_filter(z) : 0;
-	mutex_unlock(&z->lock);
-	dev_info(&z->intf->dev, "rx filter -> %#010x (or %#010x)%s\n", z->rx_filter, v,
-		 ret ? " no CFM" : "");
-	return ret ? ret : count;
-}
-
-static const struct file_operations zt_dbg_filter_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = zt_dbg_filter_read,
-	.write = zt_dbg_filter_write,
-	.llseek = default_llseek,
-};
-
-static struct dentry *zt_dbg_root;
-
-
-static ssize_t zt_dbg_hist_read(struct file *f, char __user *ub, size_t n, loff_t *pos)
-{
-	struct zt_dev *z = f->private_data;
-	char *b = kmalloc(8192, GFP_KERNEL);
-	int i, l = 0;
-	ssize_t r;
-
-	if (!b)
-		return -ENOMEM;
-	for (i = 0; i < 2048 && l < 8100; i++)
-		if (z->ipc_hist[i])
-			l += scnprintf(b + l, 8192 - l, "0x%04x %u\n",
-				       i, z->ipc_hist[i]);
-	r = simple_read_from_buffer(ub, n, pos, b, l);
-	kfree(b);
-	return r;
-}
-
-static ssize_t zt_dbg_hist_write(struct file *f, const char __user *ub, size_t n, loff_t *pos)
-{
-	struct zt_dev *z = f->private_data;
-
-	memset(z->ipc_hist, 0, sizeof(z->ipc_hist));
-	return n;
-}
-
-static const struct file_operations zt_dbg_hist_fops = {
-	.open = simple_open,
-	.read = zt_dbg_hist_read,
-	.write = zt_dbg_hist_write,
-};
-
-
-static void zt_v_bcn_work(struct work_struct *w);
-/* debug: push one beacon now, as a TBTT indication would */
-static ssize_t zt_dbg_bcn_write(struct file *f, const char __user *ub, size_t n, loff_t *pos)
-{
-	struct zt_dev *z = f->private_data;
-
-	if (READ_ONCE(z->bcn_on))
-		schedule_work(&z->bcn_work);
-	return n;
-}
-
-static const struct file_operations zt_dbg_bcn_fops = {
-	.open = simple_open,
-	.write = zt_dbg_bcn_write,
-};
-
-
-/* debug: "IIII HEXBYTES" sends vendor message IIII, waits for IIII+1, logs the CFM */
-static ssize_t zt_dbg_vmsg_write(struct file *f, const char __user *ub, size_t n, loff_t *pos)
-{
-	struct zt_dev *z = f->private_data;
-	char in[160], *sp;
-	u8 body[64], resp[64];
-	unsigned int id;
-	u16 rl = 0;
-	int len = 0, ret;
-
-	if (n >= sizeof(in))
-		return -EINVAL;
-	if (copy_from_user(in, ub, n))
-		return -EFAULT;
-	in[n] = 0;
-	if (sscanf(in, "%x", &id) != 1)
-		return -EINVAL;
-	sp = strchr(in, ' ');
-	if (sp) {
-		sp = skip_spaces(sp);
-		while (len < 64 && isxdigit(sp[0]) && isxdigit(sp[1])) {
-			if (hex2bin(body + len, sp, 1))
-				return -EINVAL;
-			len++;
-			sp += 2;
-		}
-	}
-	mutex_lock(&z->lock);
-	ret = zt_cmd_fifo_resp(z, id, body, len, (id & 1) ? -1 : (int)id + 1, 1000, resp, &rl);
-	mutex_unlock(&z->lock);
-	dev_info(&z->intf->dev, "dbg vmsg %#06x %*phN -> %d cfm %*phN\n", id, len, body, ret,
-		 min_t(int, rl, 32), resp);
-	return n;
-}
-
-static const struct file_operations zt_dbg_vmsg_fops = {
-	.open = simple_open,
-	.write = zt_dbg_vmsg_write,
-};
-
-static void zt_dbg_init(struct zt_dev *z)
-{
-	if (!zt_dbg_root)
-		zt_dbg_root = debugfs_create_dir("zt9612", NULL);
-	if (IS_ERR_OR_NULL(zt_dbg_root))
-		return;
-	debugfs_create_file("tx_raw", 0200, zt_dbg_root, z, &zt_dbg_tx_fops);
-	debugfs_create_file("rx_filter_or", 0600, zt_dbg_root, z, &zt_dbg_filter_fops);
-	debugfs_create_u32("desc_dump", 0600, zt_dbg_root, &z->desc_dump);
-	debugfs_create_u32("rx_multi", 0400, zt_dbg_root, &z->rx_multi);
-	debugfs_create_u32("txe_xfers", 0400, zt_dbg_root, &z->txe_xfers);
-	debugfs_create_u32("txe_units", 0400, zt_dbg_root, &z->txe_units);
-	debugfs_create_u32("txe_multi", 0400, zt_dbg_root, &z->txe_multi);
-	debugfs_create_u32("txe_err", 0400, zt_dbg_root, &z->txe_err);
-	debugfs_create_u32("bcnloss_cnt", 0400, zt_dbg_root, &z->bcnloss_cnt);
-	debugfs_create_u32("rx_bcn_ours", 0400, zt_dbg_root, &z->rx_bcn_ours);
-	debugfs_create_u32("rx_v_drop_fcs", 0400, zt_dbg_root, &z->rx_v_drop[0]);
-	debugfs_create_u32("rx_v_drop_decr", 0400, zt_dbg_root, &z->rx_v_drop[1]);
-	debugfs_create_u32("rx_v_drop_unenc", 0400, zt_dbg_root, &z->rx_v_drop[2]);
-	debugfs_create_u32("rx_v_drop_type", 0400, zt_dbg_root, &z->rx_v_drop[3]);
-	debugfs_create_ulong("rx_t0000", 0400, zt_dbg_root, &z->rx_type_cnt[0]);
-	debugfs_create_ulong("rx_t0004", 0400, zt_dbg_root, &z->rx_type_cnt[1]);
-	debugfs_create_ulong("rx_t0100", 0400, zt_dbg_root, &z->rx_type_cnt[2]);
-	debugfs_create_ulong("rx_t0300", 0400, zt_dbg_root, &z->rx_type_cnt[3]);
-	debugfs_create_ulong("rx_tother", 0400, zt_dbg_root, &z->rx_type_cnt[4]);
-	debugfs_create_u16("rx_tlast", 0400, zt_dbg_root, &z->last_other_type);
-	debugfs_create_file("ipc_hist", 0600, zt_dbg_root, z, &zt_dbg_hist_fops);
-	debugfs_create_file("bcn_kick", 0200, zt_dbg_root, z, &zt_dbg_bcn_fops);
-	debugfs_create_file("vmsg", 0200, zt_dbg_root, z, &zt_dbg_vmsg_fops);
-	debugfs_create_u32("ackrep_cnt", 0400, zt_dbg_root, &z->ackrep_cnt);
-	debugfs_create_u32("bcn_cnt", 0400, zt_dbg_root, &z->bcn_cnt);
-	debugfs_create_u32("tx_frames", 0400, zt_dbg_root, (u32 *)&z->tx_frames);
-	/* r34：TXQ 唤醒链路计数（wake 回调次数 / tx_work 运行次数） */
-	debugfs_create_ulong("txq_wakes", 0400, zt_dbg_root, &z->txq_wakes);
-}
 
 
 /*
@@ -1272,6 +1025,7 @@ static void zt_v_fill_desc(u8 *d, const struct zt_txmeta *m, const u8 *f, u16 fl
 	put_unaligned_le16(flen >= 24 ? (get_unaligned_le16(f + 22) >> 4) & 0xfff : 0, d + 14);
 	put_unaligned_le32((m->fl & ZT_TXF_NOACK) ? 0 : 0x200, d + 20);
 	put_unaligned_le32(m->w18, d + 24);
+#ifdef ZT9612_DEBUG
 	{
 		static int shown;
 
@@ -1289,6 +1043,7 @@ static void zt_v_fill_desc(u8 *d, const struct zt_txmeta *m, const u8 *f, u16 fl
 				       16, 1, d, TX_DESC_LEN, false);
 		}
 	}
+#endif
 }
 
 static int zt_tx_build(struct zt_dev *z, u8 *buf, size_t buf_size, size_t at,
@@ -1513,12 +1268,14 @@ v_done:
 	 *   +0x28  band（0 = 2.4 GHz，1 = 5 GHz）
 	 *   +0x2A  u16 中心频率 MHz（真实接收信道：切信道后有最长 ~22 ms 延迟）
 	 */
+#ifdef ZT9612_DEBUG
 	if (READ_ONCE(z->desc_dump)) {
 		z->desc_dump--;
 		dev_info(&z->intf->dev, "rxd t%u fc %04x len %d sa %pM a1 %pM\n", type,
 			 get_unaligned_le16(payload), flen, payload + 10, payload + 4);
 		print_hex_dump(KERN_INFO, "rxd ", DUMP_PREFIX_OFFSET, 16, 1, d, 48, false);
 	}
+#endif
 	/*
 	 * rwnx rx_vector_1 at +0x0C, decoded as the vendor does
 	 * (usbwifi_ndis650.sys FUN_14000b730): v[0] format(3:0) bw(6:4) pre(7),
@@ -1773,6 +1530,196 @@ out:
 	return ret;
 }
 
+
+
+
+#ifdef ZT9612_DEBUG
+/*
+ * Debug interfaces (make DEBUG=1). They hand raw bytes to the firmware or
+ * change what it accepts, and a malformed message is a fatal firmware assert
+ * (the device drops back to its CD-ROM identity), so they are not built by
+ * default:
+ *   /dev/zt9612       read: IPC frames from the RX fifo; write / ioctl
+ *                     ZT_IOC_TXRAW: a raw "WLAN" frame to EP8 / EP5
+ *   debugfs tx_raw    a raw "WLAN" frame to EP5
+ *   debugfs rx_filter_or, desc_dump, bcn_kick, vmsg (see below)
+ */
+#define ZT_TXRAW_MAX	8192	/* vendor tx_agg_max_len */
+
+/*
+ * 调试通道（M3.4）：/dev/zt9612 上的 ioctl ZT_IOC_TXRAW
+ * 用户态把"完整的 WLAN 帧"（含 8 字节头、不含补零）交进来，驱动原样发到 tx_ep。
+ * 为什么不用 debugfs：本机 Secure Boot 打开时内核处于 lockdown=integrity，
+ * lockdown 会拒绝写 debugfs（实测 EPERM），而 ioctl 路径不受影响。
+ */
+struct zt_txraw_req {
+	__u32 len;
+	__u32 pad;
+	__u64 data;		/* 用户态缓冲区指针 */
+};
+
+#define ZT_IOC_TXRAW	_IOW('Z', 1, struct zt_txraw_req)
+
+static long zt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct zt_dev *z = file->private_data;
+	struct zt_txraw_req req;
+	u8 *buf;
+	int ret, sent = 0;
+
+	if (cmd != ZT_IOC_TXRAW)
+		return -ENOTTY;
+	if (!READ_ONCE(z->alive))
+		return -ENODEV;
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	if (req.len < 9 || req.len > ZT_TXRAW_MAX)
+		return -EINVAL;
+	buf = memdup_user((void __user *)(unsigned long)req.data, req.len);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
+			   buf, (int)req.len, &sent, 1000);
+	kfree(buf);
+	if (ret) {
+		dev_warn(&z->intf->dev, "ioctl tx: bulk OUT 失败 (%d)\n", ret);
+		return ret;
+	}
+	z->tx_frames++;
+	return 0;
+}
+
+/*
+ * 调试通道：/sys/kernel/debug/zt9612/tx_raw
+ * 用户态把"完整的 WLAN 帧"（含 8 字节头，不含任何补零）写进来，驱动原样发到 tx_ep。
+ * 目的：M3.4 期间可以在不重新编译/加载模块的前提下批量试描述符与时序。
+ */
+static ssize_t zt_dbg_tx_write(struct file *f, const char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	struct zt_dev *z = f->private_data;
+	u8 *buf;
+	int ret, sent = 0;
+
+	if (!z || !READ_ONCE(z->alive))
+		return -ENODEV;
+	if (count < 9 || count > ZT_TXRAW_MAX)
+		return -EINVAL;
+	buf = memdup_user(ubuf, count);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
+			   buf, (int)count, &sent, 1000);
+	kfree(buf);
+	if (ret) {
+		dev_warn(&z->intf->dev, "dbg tx: bulk OUT 失败 (%d)\n", ret);
+		return ret;
+	}
+	z->tx_frames++;
+	return count;
+}
+
+static const struct file_operations zt_dbg_tx_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = zt_dbg_tx_write,
+	.llseek = noop_llseek,
+};
+
+static ssize_t zt_dbg_filter_read(struct file *f, char __user *ubuf, size_t count,
+				  loff_t *ppos)
+{
+	struct zt_dev *z = f->private_data;
+	char b[64];
+	int n = scnprintf(b, sizeof(b), "filter %#010x or %#010x fif %#x\n",
+			  z->rx_filter, z->rx_filter_or, z->fif_last);
+
+	return simple_read_from_buffer(ubuf, count, ppos, b, n);
+}
+
+static ssize_t zt_dbg_filter_write(struct file *f, const char __user *ubuf, size_t count,
+				   loff_t *ppos)
+{
+	struct zt_dev *z = f->private_data;
+	u32 v;
+	int ret = kstrtou32_from_user(ubuf, count, 0, &v);
+
+	if (ret)
+		return ret;
+	mutex_lock(&z->lock);
+	z->rx_filter_or = v;
+	ret = READ_ONCE(z->alive) ? zt_send_filter(z) : 0;
+	mutex_unlock(&z->lock);
+	dev_info(&z->intf->dev, "rx filter -> %#010x (or %#010x)%s\n", z->rx_filter, v,
+		 ret ? " no CFM" : "");
+	return ret ? ret : count;
+}
+
+static const struct file_operations zt_dbg_filter_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = zt_dbg_filter_read,
+	.write = zt_dbg_filter_write,
+	.llseek = default_llseek,
+};
+
+static void zt_v_bcn_work(struct work_struct *w);
+/* debug: push one beacon now, as a TBTT indication would */
+static ssize_t zt_dbg_bcn_write(struct file *f, const char __user *ub, size_t n, loff_t *pos)
+{
+	struct zt_dev *z = f->private_data;
+
+	if (READ_ONCE(z->bcn_on))
+		schedule_work(&z->bcn_work);
+	return n;
+}
+
+static const struct file_operations zt_dbg_bcn_fops = {
+	.open = simple_open,
+	.write = zt_dbg_bcn_write,
+};
+
+
+/* debug: "IIII HEXBYTES" sends vendor message IIII, waits for IIII+1, logs the CFM */
+static ssize_t zt_dbg_vmsg_write(struct file *f, const char __user *ub, size_t n, loff_t *pos)
+{
+	struct zt_dev *z = f->private_data;
+	char in[160], *sp;
+	u8 body[64], resp[64];
+	unsigned int id;
+	u16 rl = 0;
+	int len = 0, ret;
+
+	if (n >= sizeof(in))
+		return -EINVAL;
+	if (copy_from_user(in, ub, n))
+		return -EFAULT;
+	in[n] = 0;
+	if (sscanf(in, "%x", &id) != 1)
+		return -EINVAL;
+	sp = strchr(in, ' ');
+	if (sp) {
+		sp = skip_spaces(sp);
+		while (len < 64 && isxdigit(sp[0]) && isxdigit(sp[1])) {
+			if (hex2bin(body + len, sp, 1))
+				return -EINVAL;
+			len++;
+			sp += 2;
+		}
+	}
+	mutex_lock(&z->lock);
+	ret = zt_cmd_fifo_resp(z, id, body, len, (id & 1) ? -1 : (int)id + 1, 1000, resp, &rl);
+	mutex_unlock(&z->lock);
+	dev_info(&z->intf->dev, "dbg vmsg %#06x %*phN -> %d cfm %*phN\n", id, len, body, ret,
+		 min_t(int, rl, 32), resp);
+	return n;
+}
+
+static const struct file_operations zt_dbg_vmsg_fops = {
+	.open = simple_open,
+	.write = zt_dbg_vmsg_write,
+};
+
 /* ------------------------------------------------------------------ /dev/zt9612 */
 static int zt_open(struct inode *inode, struct file *file)
 {
@@ -1879,8 +1826,7 @@ static int zt_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static const struct file_operations zt_fops = {
-	.owner = THIS_MODULE,
+static const struct file_operations zt_fops = {	.owner = THIS_MODULE,
 	.open = zt_open,
 	.read = zt_read,
 	.write = zt_write,
@@ -1889,6 +1835,80 @@ static const struct file_operations zt_fops = {
 	.release = zt_release,
 	.llseek = noop_llseek,
 };
+#endif /* ZT9612_DEBUG */
+
+static struct dentry *zt_dbg_root;
+
+
+static ssize_t zt_dbg_hist_read(struct file *f, char __user *ub, size_t n, loff_t *pos)
+{
+	struct zt_dev *z = f->private_data;
+	char *b = kmalloc(8192, GFP_KERNEL);
+	int i, l = 0;
+	ssize_t r;
+
+	if (!b)
+		return -ENOMEM;
+	for (i = 0; i < 2048 && l < 8100; i++)
+		if (z->ipc_hist[i])
+			l += scnprintf(b + l, 8192 - l, "0x%04x %u\n",
+				       i, z->ipc_hist[i]);
+	r = simple_read_from_buffer(ub, n, pos, b, l);
+	kfree(b);
+	return r;
+}
+
+static ssize_t zt_dbg_hist_write(struct file *f, const char __user *ub, size_t n, loff_t *pos)
+{
+	struct zt_dev *z = f->private_data;
+
+	memset(z->ipc_hist, 0, sizeof(z->ipc_hist));
+	return n;
+}
+
+static const struct file_operations zt_dbg_hist_fops = {
+	.open = simple_open,
+	.read = zt_dbg_hist_read,
+	.write = zt_dbg_hist_write,
+};
+
+static void zt_dbg_init(struct zt_dev *z)
+{
+	if (!zt_dbg_root)
+		zt_dbg_root = debugfs_create_dir("zt9612", NULL);
+	if (IS_ERR_OR_NULL(zt_dbg_root))
+		return;
+	debugfs_create_u32("rx_multi", 0400, zt_dbg_root, &z->rx_multi);
+	debugfs_create_u32("txe_xfers", 0400, zt_dbg_root, &z->txe_xfers);
+	debugfs_create_u32("txe_units", 0400, zt_dbg_root, &z->txe_units);
+	debugfs_create_u32("txe_multi", 0400, zt_dbg_root, &z->txe_multi);
+	debugfs_create_u32("txe_err", 0400, zt_dbg_root, &z->txe_err);
+	debugfs_create_u32("bcnloss_cnt", 0400, zt_dbg_root, &z->bcnloss_cnt);
+	debugfs_create_u32("rx_bcn_ours", 0400, zt_dbg_root, &z->rx_bcn_ours);
+	debugfs_create_u32("rx_v_drop_fcs", 0400, zt_dbg_root, &z->rx_v_drop[0]);
+	debugfs_create_u32("rx_v_drop_decr", 0400, zt_dbg_root, &z->rx_v_drop[1]);
+	debugfs_create_u32("rx_v_drop_unenc", 0400, zt_dbg_root, &z->rx_v_drop[2]);
+	debugfs_create_u32("rx_v_drop_type", 0400, zt_dbg_root, &z->rx_v_drop[3]);
+	debugfs_create_ulong("rx_t0000", 0400, zt_dbg_root, &z->rx_type_cnt[0]);
+	debugfs_create_ulong("rx_t0004", 0400, zt_dbg_root, &z->rx_type_cnt[1]);
+	debugfs_create_ulong("rx_t0100", 0400, zt_dbg_root, &z->rx_type_cnt[2]);
+	debugfs_create_ulong("rx_t0300", 0400, zt_dbg_root, &z->rx_type_cnt[3]);
+	debugfs_create_ulong("rx_tother", 0400, zt_dbg_root, &z->rx_type_cnt[4]);
+	debugfs_create_u16("rx_tlast", 0400, zt_dbg_root, &z->last_other_type);
+	debugfs_create_file("ipc_hist", 0600, zt_dbg_root, z, &zt_dbg_hist_fops);
+	debugfs_create_u32("ackrep_cnt", 0400, zt_dbg_root, &z->ackrep_cnt);
+	debugfs_create_u32("bcn_cnt", 0400, zt_dbg_root, &z->bcn_cnt);
+	debugfs_create_u32("tx_frames", 0400, zt_dbg_root, (u32 *)&z->tx_frames);
+	/* r34：TXQ 唤醒链路计数（wake 回调次数 / tx_work 运行次数） */
+	debugfs_create_ulong("txq_wakes", 0400, zt_dbg_root, &z->txq_wakes);
+#ifdef ZT9612_DEBUG
+	debugfs_create_file("tx_raw", 0200, zt_dbg_root, z, &zt_dbg_tx_fops);
+	debugfs_create_file("rx_filter_or", 0600, zt_dbg_root, z, &zt_dbg_filter_fops);
+	debugfs_create_u32("desc_dump", 0600, zt_dbg_root, &z->desc_dump);
+	debugfs_create_file("bcn_kick", 0200, zt_dbg_root, z, &zt_dbg_bcn_fops);
+	debugfs_create_file("vmsg", 0200, zt_dbg_root, z, &zt_dbg_vmsg_fops);
+#endif
+}
 
 
 /* ================================================================== mac80211 (M3.1)
@@ -3150,7 +3170,7 @@ static void zt_mac_configure_filter(struct ieee80211_hw *hw, unsigned int change
 	*total_flags &= ZT_SUPPORTED_FILTERS;
 	mutex_lock(&z->lock);
 	z->fif_last = *total_flags;
-	z->rx_filter = zt_rx_filter(*total_flags) | z->rx_filter_or;
+	z->rx_filter = zt_rx_filter(*total_flags) | ZT_RX_FILTER_OR(z);
 	if (READ_ONCE(z->alive)) {
 		if (zt_send_filter(z))
 			dev_warn(&z->intf->dev, "MM_SET_FILTER %#010x: no CFM\n", z->rx_filter);
@@ -4381,6 +4401,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	}
 	schedule_delayed_work(&z->hb_work, msecs_to_jiffies(HB_INTERVAL_MS));
 
+#ifdef ZT9612_DEBUG
 	z->misc.minor = MISC_DYNAMIC_MINOR;
 	z->misc.name = "zt9612";
 	z->misc.fops = &zt_fops;
@@ -4393,6 +4414,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 
 	dev_info(&intf->dev, "M1+M2 done: firmware running, /dev/zt9612 %s\n",
 		 z->misc_ok ? "ready" : "unavailable");
+#endif
 
 	zt_dbg_init(z);
 	zt_mac_register(z);
@@ -4447,10 +4469,12 @@ static void zt_disconnect(struct usb_interface *intf)
 	cancel_delayed_work_sync(&z->hb_work);
 	wake_up_interruptible_all(&z->rx_wait);	/* 唤醒阻塞中的 read() */
 
+#ifdef ZT9612_DEBUG
 	if (z->misc_ok) {
 		misc_deregister(&z->misc);
 		z->misc_ok = false;
 	}
+#endif
 	if (zt_dbg_root) {
 		debugfs_remove_recursive(zt_dbg_root);
 		zt_dbg_root = NULL;

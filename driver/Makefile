@@ -1,22 +1,27 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# ZT9612U (ZTOP / Zhaotong Micro ACEV100) USB Wi-Fi driver - out-of-tree build
+# ZT9612U (ZTOP ACEV100) USB Wi-Fi driver - out-of-tree build
 #
-# 这个 Makefile 同时是 Kbuild 文件，也是用户入口。
-# 内核目录定位遵循约定：KERNEL_SRC / KSRC / KDIR 任选其一覆盖，
-# 默认 /lib/modules/$(uname -r)/build，**不含任何绝对开发机路径**。
+# This file is both the Kbuild file and the user entry point.
+# Kernel tree: KERNEL_SRC / KSRC / KDIR, default /lib/modules/$(uname -r)/build.
 #
-# 常用目标：
-#   make             编译 zt9612.ko
-#   make sign        编译并用 MOK 密钥签名（Secure Boot 机器必须）
-#   make sign-install 签名 + 安装
-#   make install     安装到 /lib/modules/$(uname -r)/extra/ 并 depmod
-#   make uninstall   移除已安装模块
-#   make checkpatch  用内核 checkpatch.pl 检查源码风格
-#   make clean       清理构建产物
-#   make help        列出全部目标
+#   make              build zt9612.ko
+#   make DEBUG=1      also build the debug interfaces (/dev/zt9612, debugfs
+#                     tx_raw / vmsg / rx_filter_or / desc_dump / bcn_kick);
+#                     they can crash the firmware, never use them in production
+#   make sign         build and sign with a MOK key (Secure Boot)
+#   make sign-install sign + install
+#   make install      install to /lib/modules/$(uname -r)/extra/ and depmod
+#   make uninstall    remove the installed module
+#   make checkpatch   run the kernel's checkpatch.pl on the source
+#   make clean        remove build products
+#   make help         list the targets
 
 obj-m += zt9612.o
+
+ifneq ($(filter 1 y,$(DEBUG)),)
+ccflags-y += -DZT9612_DEBUG
+endif
 
 KVER ?= $(if $(KERNELRELEASE),$(KERNELRELEASE),$(shell uname -r))
 KSRC ?= $(if $(KERNEL_SRC),$(KERNEL_SRC),$(if $(KDIR),$(KDIR),/lib/modules/$(KVER)/build))
@@ -25,7 +30,7 @@ JOBS ?= $(shell nproc --ignore=1 2>/dev/null || echo 2)
 MODNAME    := zt9612
 MODDESTDIR := /lib/modules/$(KVER)/extra
 
-# 签名密钥只应存在于本机，切勿提交到仓库（见 .gitignore）
+# signing keys stay on this machine; never commit them (see .gitignore)
 MOK_PRIV ?= MOK.priv
 MOK_PEM  ?= MOK.pem
 
@@ -36,8 +41,8 @@ modules:
 
 sign: modules
 	@if [ ! -f $(MOK_PRIV) ] || [ ! -f $(MOK_PEM) ]; then \
-		echo "错误：找不到签名密钥 $(MOK_PRIV) / $(MOK_PEM)"; \
-		echo "生成密钥与 MOK 注册流程见 README.md「Secure Boot」一节"; \
+		echo "error: signing key $(MOK_PRIV) / $(MOK_PEM) not found"; \
+		echo "see 'Secure Boot' in INSTALL.md for creating and enrolling a MOK"; \
 		exit 1; \
 	fi
 	$(KSRC)/scripts/sign-file sha256 $(MOK_PRIV) $(MOK_PEM) $(MODNAME).ko
@@ -49,16 +54,16 @@ install: modules
 	install -d $(MODDESTDIR)
 	install -p -m 644 $(MODNAME).ko $(MODDESTDIR)/
 	/sbin/depmod -a $(KVER)
-	@echo "已安装到 $(MODDESTDIR)/$(MODNAME).ko"
+	@echo "installed $(MODDESTDIR)/$(MODNAME).ko"
 
 uninstall:
 	rm -f $(MODDESTDIR)/$(MODNAME).ko
 	/sbin/depmod -a $(KVER)
-	@echo "已移除 $(MODDESTDIR)/$(MODNAME).ko （已加载的模块需重启后才消失）"
+	@echo "removed $(MODDESTDIR)/$(MODNAME).ko (a loaded module stays until unloaded)"
 
 checkpatch:
 	@test -f $(KSRC)/scripts/checkpatch.pl || { \
-		echo "错误：找不到 $(KSRC)/scripts/checkpatch.pl（需要 linux-headers-$(KVER)）"; exit 1; }
+		echo "error: $(KSRC)/scripts/checkpatch.pl not found (needs linux-headers-$(KVER))"; exit 1; }
 	$(KSRC)/scripts/checkpatch.pl --no-tree --strict --file $(MODNAME).c
 
 clean:
@@ -66,9 +71,9 @@ clean:
 	rm -f *.o *.ko *.mod *.mod.c *.cmd .*.cmd modules.order Module.symvers
 
 help:
-	@echo "可用目标："
+	@echo "targets:"
 	@grep -E '^[a-zA-Z_-]+:' $(lastword $(MAKEFILE_LIST)) | cut -d: -f1 | sort -u | sed 's/^/  /'
 	@echo
-	@echo "可覆盖变量：KVER=$(KVER)  KSRC=$(KSRC)  JOBS=$(JOBS)"
+	@echo "variables: KVER=$(KVER)  KSRC=$(KSRC)  JOBS=$(JOBS)  DEBUG=$(DEBUG)"
 
 .PHONY: all modules sign sign-install install uninstall checkpatch clean help
