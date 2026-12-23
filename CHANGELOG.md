@@ -22,6 +22,33 @@
   debugfs files that write to the firmware are only built with
   `make DEBUG=1`. `driver/zt9612_fw.c` removed. Comments, log messages and
   the documentation are in English; routine messages are `dev_dbg`.
+- Fixes found in the cleanup review:
+  - MM 0x106 (station bandwidth / NSS change) used the wrong encoding: NSS
+    is zero-based in the firmware (0x610e833e), so a peer dropping to one
+    stream was set to two. Only the BW / NSS bits are passed now, and the
+    message is sent from a work item (`.sta_rc_update` is atomic; it used
+    to send over USB from there, without `z->lock`).
+  - `tx_work` kept raw `ieee80211_txq` pointers that a station removal
+    could free; it now records only the woken ACs (no 16-entry limit).
+  - `mac80211 stop` lets a running TX pass finish before releasing the
+    frames that wait for an ACK report, and frees the frames still queued.
+  - Disconnect cancels `tim_work`, `bcn_work` and the new `rc_work`, which
+    could run after the instance was freed.
+  - Commands drop stale IPC frames before they wait, so a late CFM of an
+    earlier command with the same id cannot answer the new one.
+  - CFM payload copies (`zt_cmd()`, `zt_cmd_fifo_resp()`) are bounded by
+    the caller's buffer; the device's length field could overrun the 64-byte
+    stack buffers by about 8 KB.
+  - Stopping a TX BA session never fails (mac80211 warned on unload), and
+    `scan_work` is cancelled again after `ieee80211_unregister_hw()`.
+  - debugfs moved to `ieee80211/phyN/zt9612/`, one directory per adapter
+    (a second adapter used to get none, and unplugging either removed the
+    shared one). `tx_frames` is a full-width counter, debugfs file
+    operations hold a module reference, and `rx_bcn_ours` (a hard-coded
+    address prefix) is gone.
+  - `install-driver.sh` is in English and installs the firmware with the
+    fwcutter instead of checking one pinned hash; the cutter gained
+    `--check FW_BIN`.
 
 ## [Unreleased] r62（2026-10-08）：卸载路径的**工作项重排窗口**（已修，补丁待实机回归）
 

@@ -90,7 +90,6 @@
 #define EP_TX_NUM	5
 #define TX_DESC_LEN	28
 #define TX_TYPE_DATA	0x0000		/* WLAN type of TX frames (same as RX 0x0000) */
-#define ZT_MAX_PEND_TXQ	16		/* TXQs wake_tx_queue can note before tx_work runs */
 
 #define T_IPC		0x0100
 #define T_FW_WRITE	0x0200
@@ -107,6 +106,8 @@
 #define ZT_MAGIC	0x545A		/* "ZT" */
 
 struct zt_tim_req { u8 vif, set; u16 aid; };
+struct zt_rc_req { u8 vif, changed, bw, nss; };
+#define ZT_FW_STAS	10		/* firmware station table: sta_idx 0-9 */
 
 struct zt_txmeta;
 
@@ -169,9 +170,8 @@ struct zt_dev {
 	/* .tx and wake_tx_queue only queue; tx_work (process context) sends */
 	struct sk_buff_head	txq;
 	struct work_struct	tx_work;
-	struct ieee80211_txq	*txq_pend[ZT_MAX_PEND_TXQ];
-	int			txq_n;
-	spinlock_t		txq_lock;	/* txq_pend, txq_n */
+	u8			txq_acs;	/* ACs woken since the last tx_work pass */
+	spinlock_t		txq_lock;	/* txq_acs */
 	/* TX metadata of the frame being built (FUN_140008ec8 sw_txhdr) */
 	const struct zt_txmeta	*tx_meta;
 
@@ -206,7 +206,10 @@ struct zt_dev {
 
 	/* set_tim may be atomic; the vendor sends MM 0x42 non-blocking */
 	struct work_struct	tim_work;
-	spinlock_t		tim_lock;	/* tim_q ring */
+	struct work_struct	rc_work;	/* MM 0x106 from .sta_rc_update (atomic) */
+	struct zt_rc_req	rc_q[ZT_FW_STAS];	/* latest request per sta_idx */
+	u16			rc_pend;	/* sta_idx bitmap, under tim_lock */
+	spinlock_t		tim_lock;	/* tim_q ring, rc_q / rc_pend */
 	struct zt_tim_req	tim_q[16];
 	u8			tim_head, tim_tail;
 
@@ -225,7 +228,6 @@ struct zt_dev {
 	u32			ackrep_cnt, bcn_cnt, bcnloss_cnt, rx_multi;
 	/* fcs, decr_err, protected-but-clear, bad decr_type */
 	u32			rx_v_drop[4];
-	u32			rx_bcn_ours;	/* beacons from 02:00:00:00:* */
 	unsigned long		rx_beacons, rx_probe_resp;
 	/* WLAN type 0x0000, 0x0004, 0x0100, 0x0300, other */
 	unsigned long		rx_type_cnt[5];
@@ -427,7 +429,7 @@ static void zt_hb_work(struct work_struct *w)
 /* ------------------------------------------------------------------ IPC commands */
 
 static int zt_cmd(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
-		  int want_cfm, int timeout_ms, u8 *resp, u16 *resp_len)
+		  int want_cfm, int timeout_ms, u8 *resp, u16 resp_max, u16 *resp_len)
 {
 	u8 *msg = z->pl;
 	unsigned long end;
@@ -468,7 +470,8 @@ static int zt_cmd(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 		if (resp && resp_len) {
 			u16 rl = (len >= 16) ? get_unaligned_le16(z->rx + 14) : 0;
 
-			rl = min_t(u16, rl, (u16)(len - 16));
+			/* the length is the device's word: bound it by the frame and resp */
+			rl = min3(rl, (u16)(len - 16), resp_max);
 			if (rl)
 				memcpy(resp, z->rx + 16, rl);
 			*resp_len = rl;
@@ -483,40 +486,62 @@ static int zt_cmd(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
  * Once the RX URBs run, a synchronous read would race them for the same IN
  * endpoint, so commands take their confirm from the kfifo the URBs fill.
  */
+/*
+ * Take one complete frame (u16 length + frame, see zt_rx_complete) into z->rx.
+ * The URB callback writes the length and the frame with two kfifo_in() calls,
+ * so a frame is only taken once all of it is there. -EAGAIN: none complete yet.
+ */
+static int zt_kfifo_pop(struct zt_dev *z, u16 *type, int *len)
+{
+	u8 hdr[2];
+	u16 flen;
+
+	if (kfifo_out_peek(&z->rx_fifo, hdr, 2) != 2)
+		return -EAGAIN;
+	flen = get_unaligned_le16(hdr);
+	if (flen < 8 || flen > ZT_RX_MAX_FRAME) {
+		kfifo_skip_count(&z->rx_fifo, 2);	/* garbage length, resync */
+		return -EINVAL;
+	}
+	if (kfifo_len(&z->rx_fifo) < 2 + flen)
+		return -EAGAIN;
+	kfifo_skip_count(&z->rx_fifo, 2);
+	if (kfifo_out(&z->rx_fifo, z->rx, flen) != flen)
+		return -EINVAL;
+	*len = flen;
+	*type = get_unaligned_le16(z->rx + 6);
+	return 0;
+}
+
 static int zt_kfifo_recv(struct zt_dev *z, u16 *type, int *len, int timeout_ms)
 {
 	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
 
 	while (time_before(jiffies, end)) {
-		u8 hdr[2];
-		u16 flen;
+		int r = zt_kfifo_pop(z, type, len);
 
-		if (kfifo_len(&z->rx_fifo) < 2) {
+		if (!r)
+			return 0;
+		if (r == -EAGAIN)
 			msleep(2);
-			continue;
-		}
-		if (kfifo_out_peek(&z->rx_fifo, hdr, 2) != 2)
-			continue;
-		flen = (u16)hdr[0] | ((u16)hdr[1] << 8);
-		if (flen < 8 || flen > ZT_RX_MAX_FRAME) {
-			unsigned int d = kfifo_out(&z->rx_fifo, hdr, 2);	/* garbage, drop */
-
-			(void)d;
-			continue;
-		}
-		if (kfifo_len(&z->rx_fifo) < 2 + flen) {
-			msleep(2);
-			continue;
-		}
-		if (kfifo_out(&z->rx_fifo, hdr, 2) != 2)
-			continue;
-		if (kfifo_out(&z->rx_fifo, z->rx, flen) != flen)
-			continue;
-		*len = flen;
-		*type = get_unaligned_le16(z->rx + 6);
-		return 0;
 	}
 	return -ETIMEDOUT;
+}
+
+/*
+ * Before a command: drop the complete frames still queued (CFMs of non-blocking
+ * messages, late CFMs of timed-out ones, indications nobody waits for), so a
+ * stale CFM with the same id cannot answer this command and the fifo has room.
+ */
+static void zt_kfifo_flush(struct zt_dev *z)
+{
+	u16 type;
+	int len, n = 0;
+
+	while (zt_kfifo_pop(z, &type, &len) != -EAGAIN)
+		n++;
+	if (n)
+		dev_dbg(&z->intf->dev, "ipc: dropped %d stale frame(s)\n", n);
 }
 
 static int zt_cmd_fifo(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
@@ -533,6 +558,8 @@ static int zt_cmd_fifo(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 	if (plen && params)
 		memcpy(msg + 8, params, plen);
 
+	if (want_cfm >= 0)
+		zt_kfifo_flush(z);
 	ret = zt_send(z, T_IPC, msg, 8 + plen);
 	if (ret)
 		return ret;
@@ -564,7 +591,8 @@ static int zt_cmd_fifo(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
  * lmac_msg { id @8, dest @10, src @12, param_len @14 } + payload @16.
  */
 static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
-			    int want_cfm, int timeout_ms, u8 *resp, u16 *resp_len)
+			    int want_cfm, int timeout_ms, u8 *resp, u16 resp_max,
+			    u16 *resp_len)
 {
 	u8 *msg = z->pl;
 	unsigned long end;
@@ -577,6 +605,8 @@ static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen
 	if (plen && params)
 		memcpy(msg + 8, params, plen);
 
+	if (want_cfm >= 0)
+		zt_kfifo_flush(z);
 	ret = zt_send(z, T_IPC, msg, 8 + plen);
 	if (ret)
 		return ret;
@@ -600,7 +630,8 @@ static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen
 		if (resp && resp_len) {
 			u16 rl = (len >= 16) ? get_unaligned_le16(z->rx + 14) : 0;
 
-			rl = min_t(u16, rl, (u16)(len - 16));
+			/* the length is the device's word: bound it by the frame and resp */
+			rl = min3(rl, (u16)(len - 16), resp_max);
 			if (rl)
 				memcpy(resp, z->rx + 16, rl);
 			*resp_len = rl;
@@ -629,7 +660,7 @@ static int zt_run_init(struct zt_dev *z)
 
 	/* MM_RESET: right after RUN the firmware may not take commands yet; retry 3 times */
 	for (i = 0; i < 3; i++) {
-		if (!zt_cmd(z, 0x0000, NULL, 0, 0x0001, 3000, NULL, NULL))
+		if (!zt_cmd(z, 0x0000, NULL, 0, 0x0001, 3000, NULL, 0, NULL))
 			break;
 		dev_warn(&z->intf->dev, "MM_RESET no cfm, retry %d/3\n", i + 1);
 		msleep(200);
@@ -638,16 +669,16 @@ static int zt_run_init(struct zt_dev *z)
 		dev_err(&z->intf->dev, "firmware not answering MM_RESET\n");
 		return -ETIMEDOUT;
 	}
-	ret = zt_cmd(z, 0x0004, NULL, 0, 0x0005, 3000, NULL, NULL);
+	ret = zt_cmd(z, 0x0004, NULL, 0, 0x0005, 3000, NULL, 0, NULL);
 	if (ret)
 		return ret;
 
-	zt_cmd(z, 0x0102, &zero, 1, 0x0103, 3000, NULL, NULL);
-	zt_cmd(z, 0x010a, &zero, 1, 0x010b, 3000, NULL, NULL);
-	zt_cmd(z, 0x0112, &zero, 1, -1, 300, NULL, NULL);
+	zt_cmd(z, 0x0102, &zero, 1, 0x0103, 3000, NULL, 0, NULL);
+	zt_cmd(z, 0x010a, &zero, 1, 0x010b, 3000, NULL, 0, NULL);
+	zt_cmd(z, 0x0112, &zero, 1, -1, 300, NULL, 0, NULL);
 
 	rlen = 0;
-	if (!zt_cmd(z, 0x0100, &zero, 1, 0x0101, 3000, resp, &rlen) && rlen >= 7) {
+	if (!zt_cmd(z, 0x0100, &zero, 1, 0x0101, 3000, resp, sizeof(resp), &rlen) && rlen >= 7) {
 		/* 0x0101 parameters: { u8 status; u8 mac[6]; } (plen 7) */
 		dev_dbg(&z->intf->dev, "fw 0x0101: status=%u mac=%pM\n",
 			resp[0], resp + 1);
@@ -659,7 +690,7 @@ static int zt_run_init(struct zt_dev *z)
 	}
 
 	dev_dbg(&z->intf->dev, "MM_START_REQ (rf init, waiting ~6.5s)\n");
-	ret = zt_cmd(z, 0x0002, zeros13, sizeof(zeros13), 0x0003, 15000, NULL, NULL);
+	ret = zt_cmd(z, 0x0002, zeros13, sizeof(zeros13), 0x0003, 15000, NULL, 0, NULL);
 	if (ret) {
 		dev_err(&z->intf->dev, "MM_START_CFM not received\n");
 		return ret;
@@ -667,10 +698,10 @@ static int zt_run_init(struct zt_dev *z)
 	dev_dbg(&z->intf->dev, "MM_START_CFM received (firmware up)\n");
 
 	for (i = 0; i < 4; i++)
-		zt_cmd(z, 0x050E, five_e[i], sizeof(five_e[i]), -1, 0, NULL, NULL);
+		zt_cmd(z, 0x050E, five_e[i], sizeof(five_e[i]), -1, 0, NULL, 0, NULL);
 	msleep(50);
 
-	zt_cmd(z, 0x0022, &one, 1, 0x0023, 3000, NULL, NULL);
+	zt_cmd(z, 0x0022, &one, 1, 0x0023, 3000, NULL, 0, NULL);
 	dev_dbg(&z->intf->dev, "init done, firmware running\n");
 	return 0;
 }
@@ -1186,15 +1217,10 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 	if (flen >= 24) {
 		u16 fc = get_unaligned_le16(payload);
 
-		if ((fc & 0x00fc) == 0x0080) {
-			static const u8 oui[4] = { 0x02, 0x00, 0x00, 0x00 };
-
+		if ((fc & 0x00fc) == 0x0080)
 			z->rx_beacons++;
-			if (!memcmp(payload + 10, oui, 4))
-				z->rx_bcn_ours++;
-		} else if ((fc & 0x00fc) == 0x0050) {
+		else if ((fc & 0x00fc) == 0x0050)
 			z->rx_probe_resp++;
-		}
 	}
 
 	st = IEEE80211_SKB_RXCB(skb);
@@ -1659,6 +1685,7 @@ static ssize_t zt_dbg_bcn_write(struct file *f, const char __user *ub, size_t n,
 }
 
 static const struct file_operations zt_dbg_bcn_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = zt_dbg_bcn_write,
 };
@@ -1691,7 +1718,8 @@ static ssize_t zt_dbg_vmsg_write(struct file *f, const char __user *ub, size_t n
 		}
 	}
 	mutex_lock(&z->lock);
-	ret = zt_cmd_fifo_resp(z, id, body, len, (id & 1) ? -1 : (int)id + 1, 1000, resp, &rl);
+	ret = zt_cmd_fifo_resp(z, id, body, len, (id & 1) ? -1 : (int)id + 1, 1000, resp, sizeof(resp),
+			       &rl);
 	mutex_unlock(&z->lock);
 	dev_dbg(&z->intf->dev, "dbg vmsg %#06x %*phN -> %d cfm %*phN\n", id, len, body, ret,
 		min_t(int, rl, 32), resp);
@@ -1699,6 +1727,7 @@ static ssize_t zt_dbg_vmsg_write(struct file *f, const char __user *ub, size_t n
 }
 
 static const struct file_operations zt_dbg_vmsg_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = zt_dbg_vmsg_write,
 };
@@ -1820,8 +1849,6 @@ static const struct file_operations zt_fops = {	.owner = THIS_MODULE,
 };
 #endif /* ZT9612_DEBUG */
 
-static struct dentry *zt_dbg_root;
-
 static ssize_t zt_dbg_hist_read(struct file *f, char __user *ub, size_t n, loff_t *pos)
 {
 	struct zt_dev *z = f->private_data;
@@ -1849,16 +1876,26 @@ static ssize_t zt_dbg_hist_write(struct file *f, const char __user *ub, size_t n
 }
 
 static const struct file_operations zt_dbg_hist_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
+	.llseek = default_llseek,
 	.read = zt_dbg_hist_read,
 	.write = zt_dbg_hist_write,
 };
 
+/*
+ * Per-adapter counters in <debugfs>/ieee80211/phyN/zt9612/. The directory lives
+ * under the wiphy's, so ieee80211_unregister_hw() removes it before the instance
+ * is freed, and two adapters never share (or delete) each other's files.
+ */
 static void zt_dbg_init(struct zt_dev *z)
 {
-	if (!zt_dbg_root)
-		zt_dbg_root = debugfs_create_dir("zt9612", NULL);
-	if (IS_ERR_OR_NULL(zt_dbg_root))
+	struct dentry *zt_dbg_root;
+
+	if (!z->hw || IS_ERR_OR_NULL(z->hw->wiphy->debugfsdir))
+		return;
+	zt_dbg_root = debugfs_create_dir("zt9612", z->hw->wiphy->debugfsdir);
+	if (IS_ERR(zt_dbg_root))
 		return;
 	debugfs_create_u32("rx_multi", 0400, zt_dbg_root, &z->rx_multi);
 	debugfs_create_u32("txe_xfers", 0400, zt_dbg_root, &z->txe_xfers);
@@ -1866,7 +1903,6 @@ static void zt_dbg_init(struct zt_dev *z)
 	debugfs_create_u32("txe_multi", 0400, zt_dbg_root, &z->txe_multi);
 	debugfs_create_u32("txe_err", 0400, zt_dbg_root, &z->txe_err);
 	debugfs_create_u32("bcnloss_cnt", 0400, zt_dbg_root, &z->bcnloss_cnt);
-	debugfs_create_u32("rx_bcn_ours", 0400, zt_dbg_root, &z->rx_bcn_ours);
 	debugfs_create_u32("rx_v_drop_fcs", 0400, zt_dbg_root, &z->rx_v_drop[0]);
 	debugfs_create_u32("rx_v_drop_decr", 0400, zt_dbg_root, &z->rx_v_drop[1]);
 	debugfs_create_u32("rx_v_drop_unenc", 0400, zt_dbg_root, &z->rx_v_drop[2]);
@@ -1880,7 +1916,7 @@ static void zt_dbg_init(struct zt_dev *z)
 	debugfs_create_file("ipc_hist", 0600, zt_dbg_root, z, &zt_dbg_hist_fops);
 	debugfs_create_u32("ackrep_cnt", 0400, zt_dbg_root, &z->ackrep_cnt);
 	debugfs_create_u32("bcn_cnt", 0400, zt_dbg_root, &z->bcn_cnt);
-	debugfs_create_u32("tx_frames", 0400, zt_dbg_root, (u32 *)&z->tx_frames);
+	debugfs_create_ulong("tx_frames", 0400, zt_dbg_root, &z->tx_frames);
 	/* mac80211 wake_tx_queue calls */
 	debugfs_create_ulong("txq_wakes", 0400, zt_dbg_root, &z->txq_wakes);
 #ifdef ZT9612_DEBUG
@@ -2140,13 +2176,25 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct zt_dev *z = zt_from_hw(hw);
 
+	WRITE_ONCE(z->mac_started, false);	/* no RX injection from here on */
 	{	/* host-id frames whose ACK report will never come now */
+		struct sk_buff *q;
 		unsigned long fl;
 		int k;
 
 		WRITE_ONCE(z->bcn_on, false);
 		hrtimer_cancel(&z->bcn_timer);
 		cancel_work_sync(&z->bcn_work);
+		/*
+		 * Let an in-flight TX pass finish first, or it could park a new
+		 * host-id frame after the purge below; then drop what .tx queued.
+		 */
+		cancel_work_sync(&z->tx_work);
+		while ((q = skb_dequeue(&z->txq)))
+			ieee80211_free_txskb(hw, q);
+		spin_lock_irqsave(&z->txq_lock, fl);
+		z->txq_acs = 0;
+		spin_unlock_irqrestore(&z->txq_lock, fl);
 		for (k = 1; k < 32; k++) {
 			struct sk_buff *skb;
 
@@ -2159,7 +2207,6 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 		}
 	}
 
-	WRITE_ONCE(z->mac_started, false);
 	dev_dbg(&z->intf->dev, "mac80211: stop\n");
 }
 
@@ -2209,7 +2256,12 @@ static void zt_v_bcn_loss_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
 		ieee80211_beacon_loss(vif);
 }
 
-static int zt_v_sta_rc_update2(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed, u8 bw, u8 nss);
+/* MM 0x106 "changed" bits as the firmware reads them (see zt_v_sta_rc_update) */
+#define ZT_RC_BW	BIT(0)
+#define ZT_RC_NSS	BIT(3)
+
+static int zt_v_sta_rc_update(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed, u8 bw,
+			      u8 nss);
 
 /* rwnx_ops_set_rts_threshold (FUN_140002b50): returns 0, nothing sent */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
@@ -2387,11 +2439,49 @@ static void zt_v_mac_sta_rc_update(struct ieee80211_hw *hw, struct ieee80211_vif
 {
 	struct zt_dev *z = zt_from_hw(hw);
 	struct zt_sta *zs = zt_sta(sta);
+	struct zt_rc_req *r;
+	unsigned long fl;
+	u8 c = (changed & IEEE80211_RC_BW_CHANGED ? ZT_RC_BW : 0) |
+	       (changed & IEEE80211_RC_NSS_CHANGED ? ZT_RC_NSS : 0);
 
-	if (!(changed & (IEEE80211_RC_BW_CHANGED | IEEE80211_RC_NSS_CHANGED)) || !zs->valid)
+	if (!c || !zs->valid || zs->sta_idx >= ZT_FW_STAS)
 		return;
-	zt_v_sta_rc_update2(z, zt_vif(vif)->vif_idx, zs->sta_idx, (u8)changed,
-			    sta->deflink.bandwidth, sta->deflink.rx_nss);
+	/* atomic context: keep the latest values per station, send from rc_work */
+	spin_lock_irqsave(&z->tim_lock, fl);
+	r = &z->rc_q[zs->sta_idx];
+	if (!(z->rc_pend & BIT(zs->sta_idx)))
+		r->changed = 0;
+	r->vif = zt_vif(vif)->vif_idx;
+	r->changed |= c;
+	r->bw = sta->deflink.bandwidth;
+	r->nss = sta->deflink.rx_nss ? sta->deflink.rx_nss - 1 : 0;
+	z->rc_pend |= BIT(zs->sta_idx);
+	spin_unlock_irqrestore(&z->tim_lock, fl);
+	schedule_work(&z->rc_work);
+}
+
+static void zt_v_rc_work(struct work_struct *w)
+{
+	struct zt_dev *z = container_of(w, struct zt_dev, rc_work);
+	struct zt_rc_req r;
+	unsigned long fl;
+	int i;
+
+	for (;;) {
+		spin_lock_irqsave(&z->tim_lock, fl);
+		if (!z->rc_pend) {
+			spin_unlock_irqrestore(&z->tim_lock, fl);
+			return;
+		}
+		i = __ffs(z->rc_pend);
+		z->rc_pend &= ~BIT(i);
+		r = z->rc_q[i];
+		spin_unlock_irqrestore(&z->tim_lock, fl);
+		mutex_lock(&z->lock);
+		if (READ_ONCE(z->alive))
+			zt_v_sta_rc_update(z, r.vif, i, r.changed, r.bw, r.nss);
+		mutex_unlock(&z->lock);
+	}
 }
 
 static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
@@ -2423,7 +2513,7 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 	req[0] = type;
 	memcpy(req + 1, vif->addr, 6);
 	req[7] = vif->p2p;
-	ret = zt_cmd_fifo_resp(z, 0x0006, req, 8, 0x0007, 1000, resp, &rlen);
+	ret = zt_cmd_fifo_resp(z, 0x0006, req, 8, 0x0007, 1000, resp, sizeof(resp), &rlen);
 	if (ret || rlen < 2 || resp[1]) {
 		dev_warn(&z->intf->dev, "MM_ADD_IF type %u failed: ret %d rlen %u cfm %*ph\n",
 			 type, ret, rlen, min_t(int, rlen, 8), resp);
@@ -2977,10 +3067,9 @@ static void zt_tx_one_sync(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_
 static void zt_tx_work(struct work_struct *w)
 {
 	struct zt_dev *z = container_of(w, struct zt_dev, tx_work);
-	struct ieee80211_txq *pend[ZT_MAX_PEND_TXQ];
 	unsigned long flags;
 	struct sk_buff *skb;
-	int n, i;
+	u8 acs, ac;
 
 	for (;;) {
 		/* 1) frames queued by .tx */
@@ -2988,21 +3077,26 @@ static void zt_tx_work(struct work_struct *w)
 			zt_tx_one(z, z->hw, skb, true);
 
 		/* 2) the TXQs woken since the last pass, each drained until empty */
+		/*
+		 * Only the ACs are noted, never the txq pointers: a station can be
+		 * removed (and its txqs freed) between wake_tx_queue and this pass.
+		 */
 		spin_lock_irqsave(&z->txq_lock, flags);
-		n = z->txq_n;
-		memcpy(pend, z->txq_pend, n * sizeof(pend[0]));
-		z->txq_n = 0;
+		acs = z->txq_acs;
+		z->txq_acs = 0;
 		spin_unlock_irqrestore(&z->txq_lock, flags);
 		zt_v_txe_flush_l(z);		/* comp queue drained */
-		if (!n)
+		if (!acs)
 			return;
-		for (i = 0; i < n; i++) {
+		for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
 			/*
 			 * mac80211's scheduling loop: schedule_start(ac), next_txq(ac),
 			 * tx_dequeue() until empty, return_txq(), ..., schedule_end(ac).
 			 */
-			u8 ac = pend[i]->ac;
 			int rounds = 0;
+
+			if (!(acs & BIT(ac)))
+				continue;
 
 			ieee80211_txq_schedule_start(z->hw, ac);
 			for (;;) {
@@ -3041,17 +3135,10 @@ static void zt_mac_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *
 {
 	struct zt_dev *z = zt_from_hw(hw);
 	unsigned long flags;
-	int i;
 
 	WRITE_ONCE(z->txq_wakes, z->txq_wakes + 1);
 	spin_lock_irqsave(&z->txq_lock, flags);
-	for (i = 0; i < z->txq_n; i++) {
-		if (z->txq_pend[i] == txq)
-			goto out;
-	}
-	if (z->txq_n < ZT_MAX_PEND_TXQ)
-		z->txq_pend[z->txq_n++] = txq;
-out:
+	z->txq_acs |= BIT(txq->ac);
 	spin_unlock_irqrestore(&z->txq_lock, flags);
 	schedule_work(&z->tx_work);
 }
@@ -3324,7 +3411,7 @@ static int zt_v_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *
 {
 	struct zt_dev *z = zt_from_hw(hw);
 	struct zt_sta *zs = zt_sta(p->sta);
-	u8 st;
+	u8 st = 0xff;	/* not set if the message fails */
 	int ret = 0;
 
 	if (!zs->valid)
@@ -3345,16 +3432,20 @@ static int zt_v_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *
 	case IEEE80211_AMPDU_TX_STOP_CONT:
 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
 	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+		/*
+		 * mac80211 does not let the driver refuse a stop (agg-tx.c: "HW shall
+		 * not deny going back to legacy"), so a failed BA_DEL is only logged.
+		 * After disconnect (!alive) the firmware is gone: skip the message.
+		 */
 		mutex_lock(&z->lock);
-		if (zt_v_ba_del(z, zs->sta_idx, p->tid, &st) || (st != 2 && st != 3)) {
-			dev_warn(&z->intf->dev, "ba_del Status Error %u\n", st);
-			ret = -EIO;
-		}
+		if (READ_ONCE(z->alive) &&
+		    (zt_v_ba_del(z, zs->sta_idx, p->tid, &st) || (st != 2 && st != 3)))
+			dev_warn(&z->intf->dev, "ba_del tid %u: status %u\n", p->tid, st);
 		mutex_unlock(&z->lock);
 		clear_bit(p->tid, &zs->ba_tried);
 		if (p->action != IEEE80211_AMPDU_TX_STOP_FLUSH)
 			ieee80211_stop_tx_ba_cb_irqsafe(vif, p->sta->addr, p->tid);
-		return ret;
+		return 0;
 	case IEEE80211_AMPDU_TX_OPERATIONAL:
 		mutex_lock(&z->lock);
 		ret = zt_v_ba_add(z, zs->sta_idx, 0, p->tid, p->buf_size, zs->ba_ssn[p->tid], &st);
@@ -3382,7 +3473,8 @@ static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
 	u16 rl = 0;
 	int ret;
 
-	ret = zt_cmd_fifo_resp(z, id, b, len, wait ? id + 1 : -1, 1000, tmp, &rl);
+	ret = zt_cmd_fifo_resp(z, id, b, len, wait ? id + 1 : -1, 1000, tmp, sizeof(tmp),
+			       &rl);
 	if (ret) {
 		dev_warn(&z->intf->dev, "vmsg %#06x: %s\n", id,
 			 ret == -ETIMEDOUT ? "no CFM" : "send failed");
@@ -3478,17 +3570,19 @@ static int zt_v_bss_color(struct zt_dev *z, u8 vif, u8 color, bool enabled, bool
 	return zt_v_msg(z, 0x005a, b, 5, true, NULL, 0, NULL);
 }
 
-/* FUN_14002021c MM 0x106 { vif; sta_idx; changed; bw; nss; 0 }, non-blocking */
-static int zt_v_sta_rc_update(struct zt_dev *z, u8 vif, u8 sta_idx, u8 bw)
+/* FUN_14002021c MM 0x106 { u8 vif; u8 sta_idx; u8 changed; u8 bw; u8 nss; 0 }, non-blocking.
+ * The vendor driver has the sender (rwnx_send_sta_rc_update) but never calls it, so the
+ * encoding follows the firmware handler (0x610d99e2 -> 0x610e833e):
+ *   changed bit 0 (IEEE80211_RC_BW_CHANGED): bw is read, else "unchanged";
+ *   changed bit 3 (IEEE80211_RC_NSS_CHANGED): nss is read, else "unchanged";
+ *   bw 0/1/2 = 20/40/80 MHz, larger values are ignored (keeps the current width);
+ *   nss is zero-based (0 = 1 stream, 1 = 2 streams), larger values are ignored.
+ */
+static int zt_v_sta_rc_update(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed, u8 bw,
+			      u8 nss)
 {
-	u8 b[6] = { vif, sta_idx, 1, bw, 0, 0 };
-
-	return zt_v_msg(z, 0x0106, b, 6, false, NULL, 0, NULL);
-}
-
-static int zt_v_sta_rc_update2(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed, u8 bw, u8 nss)
-{
-	u8 b[6] = { vif, sta_idx, changed, bw, nss, 0 };
+	u8 b[6] = { vif, sta_idx, changed & (ZT_RC_BW | ZT_RC_NSS), min_t(u8, bw, 2),
+		    min_t(u8, nss, 1), 0 };
 
 	return zt_v_msg(z, 0x0106, b, 6, false, NULL, 0, NULL);
 }
@@ -4060,7 +4154,7 @@ static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif 
 		/* vendor walks the vif's sta list (vif+0x340) */
 		ieee80211_iterate_stations_atomic(hw, zt_v_collect_sta, &c);
 		for (i = 0; i < c.n; i++)
-			zt_v_sta_rc_update(z, v, c.idx[i], bw);
+			zt_v_sta_rc_update(z, v, c.idx[i], ZT_RC_BW, bw, 0);
 	}
 	/* fatal firmware assert on a non-STA vif (CFG_RSSI handler) */
 	if ((changed & BSS_CHANGED_CQM) && vif->type == NL80211_IFTYPE_STATION)
@@ -4306,6 +4400,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	INIT_WORK(&z->ba_work, zt_v_ba_work);
 	spin_lock_init(&z->ba_lock);
 	INIT_WORK(&z->tim_work, zt_v_tim_work);
+	INIT_WORK(&z->rc_work, zt_v_rc_work);
 	spin_lock_init(&z->tim_lock);
 	spin_lock_init(&z->surv_lock);
 	INIT_WORK(&z->bcn_work, zt_v_bcn_work);
@@ -4391,8 +4486,8 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		z->misc_ok ? "ready" : "unavailable");
 #endif
 
-	zt_dbg_init(z);
 	zt_mac_register(z);
+	zt_dbg_init(z);
 	return 0;
 
 err_kfifo:
@@ -4439,7 +4534,7 @@ static void zt_disconnect(struct usb_interface *intf)
 	cancel_work_sync(&z->ba_work);
 	skb_queue_purge(&z->txq);
 	spin_lock_irq(&z->txq_lock);
-	z->txq_n = 0;
+	z->txq_acs = 0;
 	spin_unlock_irq(&z->txq_lock);
 	cancel_delayed_work_sync(&z->hb_work);
 	wake_up_interruptible_all(&z->rx_wait);	/* wake blocked read() */
@@ -4450,9 +4545,14 @@ static void zt_disconnect(struct usb_interface *intf)
 		z->misc_ok = false;
 	}
 #endif
-	debugfs_remove_recursive(zt_dbg_root);
-	zt_dbg_root = NULL;
-	zt_mac_unregister(z);
+	zt_mac_unregister(z);		/* also removes the debugfs files */
+	/* works mac80211 callbacks queue; none can be queued again after unregister */
+	cancel_work_sync(&z->scan_work);
+	cancel_work_sync(&z->tim_work);
+	cancel_work_sync(&z->rc_work);
+	cancel_work_sync(&z->bcn_work);
+	cancel_work_sync(&z->tx_work);
+	cancel_work_sync(&z->ba_work);
 
 	if (zt_rx_stop(z)) {
 		dev_warn(&intf->dev, "disconnected (teardown incomplete, instance leaked)\n");

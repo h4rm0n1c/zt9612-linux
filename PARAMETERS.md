@@ -19,16 +19,15 @@ options zt9612 fw_bcn=1 ack_rep=1 survey=1 hw_gcmp=1
 
 ## debugfs (always built)
 
-`/sys/kernel/debug/zt9612/` holds read-only counters:
+`/sys/kernel/debug/ieee80211/phyN/zt9612/` (one directory per adapter) holds read-only counters:
 
 | File | Meaning |
 |---|---|
-| `tx_frames`, `txq_wakes` | Frames sent on the synchronous single-frame path (low 32 bits), `wake_tx_queue` calls |
+| `tx_frames`, `txq_wakes` | Frames sent on the synchronous single-frame path, `wake_tx_queue` calls |
 | `txe_xfers`, `txe_units`, `txe_multi`, `txe_err` | TX engine USB transfers, frames, multi-frame transfers, errors |
 | `ackrep_cnt`, `bcn_cnt`, `bcnloss_cnt` | ACK reports, beacon frames / templates sent by the host, connection-loss indications |
 | `rx_multi`, `rx_t0000` ... `rx_tother`, `rx_tlast` | RX transfers by WLAN type |
 | `rx_v_drop_fcs`, `_decr`, `_unenc`, `_type` | RX frames dropped by FCS, decrypt error, clear-but-protected, unknown cipher |
-| `rx_bcn_ours` | Beacons from OUI `02:00:00:00` |
 | `ipc_hist` | Count per device-to-host message id (task << 8 \| index). Write anything to clear it. |
 
 ## Debug build (`make DEBUG=1`)
