@@ -460,7 +460,10 @@ MODULE_PARM_DESC(vendor_seq_en, "r21 experiment: replay the vendor post-STA_ADD 
  */
 static int key_en = 2;	/* r20 实测定案：固件不做 TX 加密，默认走 mac80211 软加解密 */
 module_param(key_en, int, 0644);
-MODULE_PARM_DESC(key_en, "0=off; 1=hw key path (MM_KEY_ADD 0x24, kept for firmware TX-crypto RE — firmware accepts keys but does NOT encrypt TX, r20 proven); 2=software crypto (default, r20: WPA2 ping 0% loss ht=0/ht=1)");
+MODULE_PARM_DESC(key_en, "legacy path only (vendor_ctl=0): 0=off; 1=rwnx 44-byte KEY_ADD (wrong layout for this fw: key/len/cipher land in the wrong bytes, which is why r20 saw no TX crypto); 2=software crypto (default). The vendor_ctl path uses the fw layout with hardware CCMP/GCMP");
+static int hw_gcmp = 1;
+module_param(hw_gcmp, int, 0644);
+MODULE_PARM_DESC(hw_gcmp, "hand GCMP-128/256 and CCMP-256 keys to the firmware (codes 6/7/8; default 1)");
 static int key_rx_en;
 module_param(key_rx_en, int, 0644);
 MODULE_PARM_DESC(key_rx_en, "experimental: RX decryption-claim arm once a key is installed (0=hand frames up untouched, dump via /dev/zt9612; 1=strip 16B CCMP/TKIP IV+MIC + DECRYPTED|IV_STRIPPED|MMIC_STRIPPED; 2=strip nothing + all three flags; 3=strip nothing + DECRYPTED only)");
@@ -6346,13 +6349,22 @@ static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	case WLAN_CIPHER_SUITE_TKIP:	cipher = 1; break;
 	case WLAN_CIPHER_SUITE_CCMP:	cipher = 2; break;
 	case WLAN_CIPHER_SUITE_WEP104:	cipher = 3; break;
-	case WLAN_CIPHER_SUITE_SMS4:	cipher = 4; break;
-	default:			return -EOPNOTSUPP;	/* BIP etc. */
+	/* fw KEY_ADD codes (re-fw-mm.md); 4 = SMS4 is a fatal fw assert, 5 = BIP is
+	 * refused: both stay in mac80211 software */
+	case WLAN_CIPHER_SUITE_GCMP:	cipher = 6; break;
+	case WLAN_CIPHER_SUITE_GCMP_256: cipher = 7; break;
+	case WLAN_CIPHER_SUITE_CCMP_256: cipher = 8; break;
+	default:			return -EOPNOTSUPP;
 	}
+	/* fatal fw asserts: key index > 3, key > 32 bytes, pairwise sta index > 9 */
+	if (key->keyidx > 3 || key->keylen > 32 || (sta && zt_sta(sta)->sta_idx > 9))
+		return -EOPNOTSUPP;
 	/* FUN_14001c744: device caps +0x15 == 1 (this dongle) keeps WEP/TKIP off the
 	 * firmware; the vendor returns 0 there, which in Linux would claim hardware
 	 * crypto that is not done, so hand them to mac80211 instead. */
 	if (cipher < 4 && cipher != 2)
+		return -EOPNOTSUPP;
+	if (cipher >= 6 && !hw_gcmp)
 		return -EOPNOTSUPP;
 
 	if (cmd == DISABLE_KEY) {
@@ -6370,12 +6382,14 @@ static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	if (ret)
 		return -EIO;
 	if (cfm[0]) {
-		dev_warn(&z->intf->dev, "key_add: status %u\n", cfm[0]);
-		return -EIO;
+		/* status 1 = cipher not in this MAC's feature bits (0x26b00004);
+		 * nothing installed, so mac80211 does it in software */
+		dev_info(&z->intf->dev, "key_add: cipher %u status %u, software crypto\n",
+			 cipher, cfm[0]);
+		return -EOPNOTSUPP;
 	}
 	key->hw_key_idx = cfm[1];
-	if (cipher != 4)
-		key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV;
+	key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV;
 	dev_info(&z->intf->dev, "key_add: %s idx %u cipher %u sta %d -> hw %u\n",
 		 sta ? "pairwise" : "group", key->keyidx, cipher,
 		 sta ? zt_sta(sta)->sta_idx : -1, cfm[1]);
