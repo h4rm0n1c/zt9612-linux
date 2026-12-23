@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * zt9612.c - Linux driver for ZT9612U (ZTOP / 兆通微 ACEV100) USB WiFi adapter
+ * zt9612.c - mac80211 driver for the ZTOP ZT9612U (ACEV100) USB Wi-Fi 6 adapter
  *
- * M1 + M2:
- *   - 固件装载：批量写 488B 块 / 末块整段 XOR16 校验 / 配置块 / RUN
- *   - IPC 一问一答：每条等对应 CFM（RESET -> VERSION -> 设信道 -> START(约 6.5s) -> 配置）
- *   - 5 秒心跳 0x05c2（载荷为纯 ASCII），否则固件看门狗复位、设备退回光盘模式
- *   - /dev/zt9612 字符设备：原始报文通道，报文头 "WLAN" + u16 hlen + u16 type
+ * Firmware download: 488-byte bulk blocks, XOR16 checksum over the last
+ * block, configuration block, RUN. IPC is request/confirm: every message
+ * waits for its CFM (RESET -> VERSION -> channel -> START (~6.5 s) -> config).
+ * A 5 s heartbeat 0x05c2 (ASCII payload) keeps the firmware watchdog from
+ * resetting the device back to its CD-ROM identity. Every USB transfer is
+ * framed as "WLAN" + u16 hlen + u16 type.
  *
- * 协议来自 USB 抓包与实验记录：结论见仓库 CHANGELOG 与 re/REPORT*.md、re/DRIVER_PROGRESS.md
- * （re/ 为本地保留目录，不随公开仓库发布）。 */
+ * The protocol comes from USB captures and from reverse engineering of the
+ * vendor Windows driver (usbwifi_ndis650.sys, FUN_1400xxxxx names below) and
+ * of the device firmware.
+ */
 #include <linux/kernel.h>
 #include <linux/version.h>
 #include <linux/module.h>
@@ -43,72 +46,48 @@
 
 #define ZT_BLOCK_SIZE	488
 #define SETTINGS_ADDR	0x210CE700
-#define MAX_FRAME	1024		/* /dev 调试通道与内部接收缓冲的帧上限 */
+#define MAX_FRAME	1024		/* control / IPC frame limit for the internal RX buffer */
 #define MAX_PAYLOAD	(MAX_FRAME - 8)
 /*
- * TX 缓冲必须容得下满尺寸的 802.11 数据帧。
- *
- * 实测教训（2026-09-27，长期被误判为"设备限制"）：
- *   TX 路径沿用了 MAX_FRAME=1024，于是 `zt_tx_frame()` 的上限是
- *   1024 - 28(描述符) - 8(WLAN 头) = **988 字节**；超过的帧被驱动**直接丢弃**
- *   （`tx_dropped++`，见 zt_tx_one()），而且不报错。
- *   后果：主机发不出满尺寸段（MTU 1500 → 802.11 帧 ≈1534 字节）——
- *   下载方向看不出来（主机只回 ACK），但**上传几乎完全不通**：
- *   实测修复前 upload 0.05 Mbit/s vs download 10.48 Mbit/s（Cloudflare 测速口同口径）。
- *   同一条 ~1030 字节阈值也被误记成"设备收帧上限"：其实设备**完全能**收大帧——
- *   下载时 rxdbg 采样 14095 帧里 98.9% >1030 字节、主峰 1558 字节（满尺寸数据帧）。
- *   ping payload ≥1000 的 100% 丢包是**发不出去**（请求被丢），不是收不回来。
- *
- * 因此 TX 单独给 2048：最大帧 = 2048 - 28 - 8 = 2012 字节，足够放下 1500 MTU 的段。
+ * The TX buffer must hold a full-size 802.11 data frame:
+ * 2048 - 28 (descriptor) - 8 (WLAN header) = 2012 bytes, enough for a
+ * 1500-byte MTU. With 1024 the limit was 988 bytes and larger frames were
+ * dropped silently.
  */
-#define ZT_TX_BUF_SIZE	2048		/* TX 缓冲（z->tx / z->txd） */
+#define ZT_TX_BUF_SIZE	2048		/* z->tx / z->txd */
 #define ZT_TX_MAX_FRAME	(ZT_TX_BUF_SIZE - TX_DESC_LEN - 8)
 /* tx_work: next_txq() rounds per access category and pass */
 #define ZT_TXQ_MAX_ROUNDS	128
 /*
- * RX 缓冲必须容得下一个满尺寸的 802.11 数据帧，不能按"扫描帧都不大"来定。
- * 实测（2026-09-26）：MAX_FRAME=1024 时，ping payload ≥ 900 字节（MPDU≈968）
- * 的回复一个字节都上不了栈 —— 空口收到了，URB 缓冲装不下就直接丢，
- * 表现为 TCP/TLS 大包完全不通（MTU 声明 1500，实际可用约 917）。
- * 现在按最坏情况给：2304(MSDU 上限) + 24(MAC 头) + 8(LLC/SNAP) + 8(CCMP) + 8(WLAN 头)。
+ * The RX buffer must hold a full-size 802.11 data frame, worst case
+ * 2304 (MSDU) + 24 (MAC header) + 8 (LLC/SNAP) + 8 (CCMP) + 8 (WLAN header).
  */
 /* fw uploads frames up to frmlen 0x2000 (rxl upload 0x610d7a82) + 8 hdr + 52 desc + 4 pad */
 #define ZT_RX_BUF_SIZE	(0x2000 + 0x100)
-#define ZT_RX_MAX_FRAME	2048		/* 单帧硬上限（超过按脏帧丢弃） */
+#define ZT_RX_MAX_FRAME	2048		/* hard per-frame limit; longer is treated as garbage */
 /*
- * 接口 MTU 上限。
- *
- * 历史：曾按"设备每帧只能处理约 1 KB"的观测（ping payload 905 通、920 丢）把它设成 900，
- * 想借此逼内核不用 1500 字节的段。实测（2026-09-26）证明这样做得不偿失：
- *   * 1500 字节 MTU 下 TCP 下载正常（RX 缓冲修好后中位数约 4.2 Mbit/s，
- *     比 900 下的 3.2 Mbit/s 还高）；
- *   * 而 MTU 上限 900 会让 **IPv6 完全不可用**（IPv6 要求 MTU ≥1280，
- *     也是 mac80211 的硬下限），接口再也拿不到 IPv6 地址。
- * 因此上限回到标准值：不做设备特有限制。
- * 那段 905 字节天花板已于 2026-09-27 定案：是**驱动自己 TX 侧的上限**（见 ZT_TX_BUF_SIZE 注释），
- * 与设备无关，也不影响 TCP 数据面。
+ * Interface MTU: standard. A lower limit buys nothing and breaks IPv6, which
+ * needs at least 1280 (also the mac80211 minimum).
  */
 #define ZT_MAX_MTU	1500
 #define RX_FIFO_SIZE	(64 * 1024)
 #define HB_INTERVAL_MS	5000
 #define ZT_RX_URBS	16		/* bulk-IN reads kept in flight (vendor pool 0x180) */
 
-/* M3.2 扫描 */
-#define ZT_MAX_SCAN_CH	48		/* 2.4G 14 + 5G 25；厂商一轮扫 39 个信道，留余量 */
-#define ZT_SCAN_DWELL_MS 120		/* 每信道停留时间 */
-#define T_RX_DATA0	0x0000		/* RX 数据帧（描述符 48 字节） */
-#define T_RX_DATA4	0x0004		/* RX 数据帧（描述符 52 字节） */
+/* scanning */
+#define ZT_MAX_SCAN_CH	48		/* 2.4 GHz 14 + 5 GHz 25; the vendor scans 39 channels */
+#define ZT_SCAN_DWELL_MS 120		/* per channel */
+#define T_RX_DATA0	0x0000		/* RX frames, 48-byte descriptor */
+#define T_RX_DATA4	0x0004		/* RX frames, 52-byte descriptor */
 
-/* M3.4 TX 数据路径（从抓包还原，见 re/REPORT_M32_RX_PATH.md 与 analyze_tx.py）
- *   EP5-OUT + WLAN 帧 type=0x0000，28 字节描述符后接 802.11 帧
- *   描述符: +0x00 u32 0xffffffff | +0x04 u16 帧长 | +0x06 u16 0x0700
- *           +0x08 u16 0xff00 | +0x0a u16 0x0005 | +0x0e u16 序号
- *           +0x1a u16 0x003f
+/*
+ * TX: EP5-OUT, WLAN type 0x0000, 28-byte descriptor followed by the 802.11
+ * frame (zt_v_fill_desc has the layout).
  */
 #define EP_TX_NUM	5
 #define TX_DESC_LEN	28
-#define TX_TYPE_DATA	0x0000		/* TX 数据帧的 WLAN type（与 RX 侧 0x0000 同值） */
-#define ZT_MAX_PEND_TXQ	16		/* wake_tx_queue 一次最多登记几个待处理队列 */
+#define TX_TYPE_DATA	0x0000		/* WLAN type of TX frames (same as RX 0x0000) */
+#define ZT_MAX_PEND_TXQ	16		/* TXQs wake_tx_queue can note before tx_work runs */
 
 #define T_IPC		0x0100
 #define T_FW_WRITE	0x0200
@@ -339,7 +318,7 @@ static u32 zt_rx_filter(unsigned int fif)
 	return f;
 }
 
-/* ------------------------------------------------------------------ 閸╄櫣顢?*/
+/* ------------------------------------------------------------------ USB I/O */
 
 static u16 zt_xor16(const u8 *p, size_t len)
 {
@@ -395,7 +374,7 @@ static int zt_recv(struct zt_dev *z, u16 *type, int *len, int timeout_ms)
 	return 0;
 }
 
-/* ------------------------------------------------------------------ 韫囧啳鐑?*/
+/* ------------------------------------------------------------------ heartbeat */
 
 static void zt_heartbeat(struct zt_dev *z)
 {
@@ -413,10 +392,10 @@ static void zt_heartbeat(struct zt_dev *z)
 	slen = strlen(stamp) + 1;
 
 	put_unaligned_le16(0x05C2, pl + 0);
-	put_unaligned_le16(0x05C2 >> 10, pl + 2);	/* 心跳的 dest 也是 1（抓包实测） */
+	put_unaligned_le16(0x05C2 >> 10, pl + 2);	/* dest = task 1, as captured */
 	put_unaligned_le16(100, pl + 4);
 	put_unaligned_le16(4 + slen, pl + 6);
-	put_unaligned_le32(z->hb_seq++, pl + 8);	/* 厂商是递增序号 */
+	put_unaligned_le32(z->hb_seq++, pl + 8);	/* vendor: incrementing sequence */
 	memcpy(pl + 12, stamp, slen);
 
 	if (!zt_send(z, T_IPC, pl, 8 + 4 + slen))
@@ -437,7 +416,7 @@ static void zt_hb_work(struct work_struct *w)
 		schedule_delayed_work(&z->hb_work, msecs_to_jiffies(HB_INTERVAL_MS));
 }
 
-/* ------------------------------------------------------------------ IPC 閸涙垝鎶?*/
+/* ------------------------------------------------------------------ IPC commands */
 
 static int zt_cmd(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 		  int want_cfm, int timeout_ms, u8 *resp, u16 *resp_len)
@@ -448,9 +427,9 @@ static int zt_cmd(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 
 	put_unaligned_le16(id, msg + 0);
 	/*
-	 * dest_id 必须等于消息编号里的 task 字段（id >> 10）。
-	 * 抓包实测：MM 段（0x00xx）dest=0，厂商段 0x050e 与心跳 0x05c2 都是 dest=1。
-	 * 早期实现把 dest 写死成 0，导致 0x050e 那 4 条配置消息投递给了错误的固件任务。
+	 * dest_id must equal the task field of the message id (id >> 10):
+	 * MM messages (0x00xx) go to task 0, vendor 0x050e and heartbeat 0x05c2
+	 * to task 1.
 	 */
 	put_unaligned_le16(id >> 10, msg + 2);
 	put_unaligned_le16(100, msg + 4);
@@ -493,8 +472,8 @@ static int zt_cmd(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 }
 
 /*
- * M3.2：扫描期间 RX URB 一直在跑，不能再走 zt_recv() 的同步读（会和 URB 抢同一个
- * IN 端点）。这里改为从 URB 填充的 kfifo 里取帧，语义与 zt_recv 相同。
+ * Once the RX URBs run, a synchronous read would race them for the same IN
+ * endpoint, so commands take their confirm from the kfifo the URBs fill.
  */
 static int zt_kfifo_recv(struct zt_dev *z, u16 *type, int *len, int timeout_ms)
 {
@@ -512,7 +491,7 @@ static int zt_kfifo_recv(struct zt_dev *z, u16 *type, int *len, int timeout_ms)
 			continue;
 		flen = (u16)hdr[0] | ((u16)hdr[1] << 8);
 		if (flen < 8 || flen > ZT_RX_MAX_FRAME) {
-			unsigned int d = kfifo_out(&z->rx_fifo, hdr, 2);	/* 脏数据，丢弃 */
+			unsigned int d = kfifo_out(&z->rx_fifo, hdr, 2);	/* garbage, drop */
 
 			(void)d;
 			continue;
@@ -540,7 +519,7 @@ static int zt_cmd_fifo(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 	int ret;
 
 	put_unaligned_le16(id, msg + 0);
-	put_unaligned_le16(id >> 10, msg + 2);	/* dest = task 字段，见 zt_cmd 注释 */
+	put_unaligned_le16(id >> 10, msg + 2);	/* dest = task field, see zt_cmd */
 	put_unaligned_le16(100, msg + 4);
 	put_unaligned_le16(plen, msg + 6);
 	if (plen && params)
@@ -572,9 +551,9 @@ static int zt_cmd_fifo(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 }
 
 /*
- * 与 zt_cmd_fifo() 相同（运行时 RX URB 在跑，只能从 kfifo 取帧），区别是**把 CFM 的
- * 载荷拷回 resp** —— STA_ADD 的 3 字节结果（sta_idx/pm_state/status）就在这里。
- * 帧布局：z->rx = WLAN 头(8) + lmac_msg{id@8, dest@10, src@12, param_len@14} + 载荷@16。
+ * As zt_cmd_fifo(), but copies the CFM payload back to resp (STA_ADD returns
+ * sta_idx / pm_state / status there). Frame layout: z->rx = WLAN header (8) +
+ * lmac_msg { id @8, dest @10, src @12, param_len @14 } + payload @16.
  */
 static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 			    int want_cfm, int timeout_ms, u8 *resp, u16 *resp_len)
@@ -584,7 +563,7 @@ static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen
 	int ret;
 
 	put_unaligned_le16(id, msg + 0);
-	put_unaligned_le16(id >> 10, msg + 2);	/* dest = task 字段，见 zt_cmd 注释 */
+	put_unaligned_le16(id >> 10, msg + 2);	/* dest = task field, see zt_cmd */
 	put_unaligned_le16(100, msg + 4);
 	put_unaligned_le16(plen, msg + 6);
 	if (plen && params)
@@ -624,7 +603,6 @@ static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen
 	return -ETIMEDOUT;
 }
 
-
 static int zt_run_init(struct zt_dev *z)
 {
 	static const u8 zeros13[13];
@@ -641,7 +619,7 @@ static int zt_run_init(struct zt_dev *z)
 
 	dev_info(&z->intf->dev, "=== IPC init sequence ===\n");
 
-	/* MM_RESET閿涙艾娴愭禒璺哄灠閸氼垰濮╅弮璺哄讲閼冲€熺箷濞屸€冲櫙婢跺洤銈介幒銉︽暪閸涙垝鎶ら敍宀勫櫢鐠?3 濞?*/
+	/* MM_RESET: right after RUN the firmware may not take commands yet; retry 3 times */
 	for (i = 0; i < 3; i++) {
 		if (!zt_cmd(z, 0x0000, NULL, 0, 0x0001, 3000, NULL, NULL))
 			break;
@@ -662,9 +640,7 @@ static int zt_run_init(struct zt_dev *z)
 
 	rlen = 0;
 	if (!zt_cmd(z, 0x0100, &zero, 1, 0x0101, 3000, resp, &rlen) && rlen >= 7) {
-		/* 0x0101 的参数是 { u8 status; u8 mac[6]; }（抓包实测 plen=7）。
-		 * 早期版本误把 resp[0..5] 当 MAC，导致 MAC 整体左移一字节、
-		 * 末字节被 0 顶掉，vif 也就建在了错误的地址上。 */
+		/* 0x0101 parameters: { u8 status; u8 mac[6]; } (plen 7) */
 		dev_info(&z->intf->dev, "fw 0x0101: status=%u mac=%pM\n",
 			 resp[0], resp + 1);
 		memcpy(z->mac, resp + 1, 6);
@@ -691,7 +667,7 @@ static int zt_run_init(struct zt_dev *z)
 	return 0;
 }
 
-/* ------------------------------------------------------------------ 固件装载 */
+/* ------------------------------------------------------------------ firmware download */
 
 static int zt_wait_fw_ack(struct zt_dev *z, u8 want_sub, int timeout_ms)
 {
@@ -831,7 +807,7 @@ static int zt_boot(struct zt_dev *z)
 	if (ret)
 		goto out;
 
-	/* RUN 状态通知（type=0x0100, id=0x0200）：固件开始 IPC 初始化后会发；不等通知直接发 MM_RESET 会收不到 CFM */
+	/* RUN indication (type 0x0100, id 0x0200) comes once the firmware starts its IPC; MM_RESET sent earlier gets no CFM */
 	{
 		unsigned long end = jiffies + msecs_to_jiffies(3000);
 		u16 type = 0;
@@ -850,9 +826,7 @@ out:
 	return ret;
 }
 
-/* ------------------------------------------------------------------ 固件装载层结束 */
-
-/* ------------------------------------------------------------------ TX 数据路径（M3.4） */
+/* ------------------------------------------------------------------ TX data path */
 
 static int zt_send_filter(struct zt_dev *z)	/* call with z->lock held */
 {
@@ -863,19 +837,16 @@ static int zt_send_filter(struct zt_dev *z)	/* call with z->lock held */
 	return zt_cmd_fifo(z, 0x000e, p, 4, 0x000f, 1000);
 }
 
-
-
 /*
- * 把一条 802.11 帧拼进 TX 传输缓冲：`WLAN` 头 + 28 字节描述符 + 802.11 帧。
- * 其中 WLAN 头的 hlen = 28 + 帧长（抓包实测：111 字节的 probe request → hlen=139）。
- * 第 9 轮教训：漏掉 WLAN 头直接发描述符会让固件断言、设备复位回 ROM 模式。
+ * Append one 802.11 frame to a TX transfer buffer: WLAN header + 28-byte
+ * descriptor + frame, padded to 8 bytes. The WLAN hlen is 28 + frame length
+ * (a 111-byte probe request has hlen 139); without the WLAN header the
+ * firmware asserts and the device falls back to ROM mode.
  *
- * `at` 是**本次传输内的写入偏移**：0 = 第一个单元，>0 = 追加（聚合）。
- * `stride` 是**非末尾单元之间的固定推进量**（厂商实测 1608 字节槽位；0 = 紧凑拼接），
- * `last` 为真表示这是本次传输的最后一个单元（只补到 8 字节对齐）。
- * 本函数**不做 USB 传输**，由调用者（zt_tx_frame / zt_tx_agg_send）决定何时发。
+ * at is the write offset inside the transfer (0 = first unit, > 0 = an
+ * aggregate). No USB I/O here; callers decide when to send.
  *
- * 返回写入后的总长度（含补齐），失败返回负值。
+ * Returns the total length including padding, or a negative errno.
  */
 
 /* ================================================================== vendor TX descriptor
@@ -1099,7 +1070,7 @@ static int zt_tx_build(struct zt_dev *z, u8 *buf, size_t buf_size, size_t at,
 }
 
 /*
- * 单帧发送路径（管理帧、EAPOL、广播，以及 ampdu_en=0 时的全部帧）：一次 bulk 一个单元。
+ * Synchronous single-frame path: one unit per bulk transfer.
  */
 static int zt_tx_frame(struct zt_dev *z, const u8 *frame, u16 flen)
 {
@@ -1123,7 +1094,7 @@ static int zt_tx_frame(struct zt_dev *z, const u8 *frame, u16 flen)
 	return 0;
 }
 
-/* 记录一条设备→主机 IPC 消息 id（观测用：与厂商抓包对比，找缺失的通知） */
+/* count one device-to-host IPC message id (debugfs ipc_hist) */
 static void zt_note_msg(struct zt_dev *z, const u8 *frame, int len)
 {
 	u16 id;
@@ -1137,10 +1108,10 @@ static void zt_note_msg(struct zt_dev *z, const u8 *frame, int len)
 }
 
 /*
- * M3.2：扫描期间把 RX 数据帧里的 802.11 帧交给 mac80211。
- * RX 帧格式（第 9 轮实测）：WLAN 头 + 每帧描述符 + 802.11 帧；
- *   type=0x0000 → 描述符 48 字节；type=0x0004 → 描述符 52 字节。
- * 在 URB 完成上下文里调用，用 GFP_ATOMIC 并走 ieee80211_rx_irqsafe()。
+ * Hand an RX frame to mac80211. Each RX transfer is WLAN header + per-frame
+ * descriptor + 802.11 frame; type 0x0000 has a 48-byte descriptor, 0x0004 a
+ * 52-byte one. Runs in URB completion context (GFP_ATOMIC,
+ * ieee80211_rx_irqsafe()).
  */
 static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 {
@@ -1158,10 +1129,9 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 	type = get_unaligned_le16(buf + 6);
 
 	/*
-	 * 描述符归一化：type=0x0004 的 52 字节描述符 = 4 字节 00 前缀 +
-	 * 与 type=0x0000 的 48 字节逐字节同布局的结构（整体偏移 +4），
-	 * 所以丢掉前 4 字节后按同一套偏移读取（re/REPORT_RX_DESC.md §4）。
-	 * 一律按 type 判定，不用"前 4 字节是否为 0"来猜。
+	 * The 52-byte type-0x0004 descriptor is a 4-byte prefix followed by the
+	 * 48-byte type-0x0000 layout, so drop the prefix and read both with the
+	 * same offsets. Always decide by type.
 	 */
 	switch (type) {
 	case T_RX_DATA0:
@@ -1173,7 +1143,7 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 		d = buf + 12;		/* payload + 4 */
 		break;
 	default:
-		return;			/* IPC / 事件帧不往 mac80211 送 */
+		return;			/* IPC / event frames are not for mac80211 */
 	}
 	if (hlen <= off || 8 + hlen > len)
 		return;
@@ -1189,7 +1159,7 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 		return;
 	skb_put_data(skb, payload, flen);
 
-	/* 统计：beacon(0x80) 与 probe response(0x50)，用于验证 TX 是否真的发出去了 */
+	/* count beacons (0x80) and probe responses (0x50) */
 	if (flen >= 24) {
 		u16 fc = get_unaligned_le16(payload);
 
@@ -1263,10 +1233,11 @@ v_drop:
 v_done:
 
 	/*
-	 * d 指向归一化（48B 坐标系）描述符，字段语义见 re/REPORT_RX_DESC.md：
-	 *   +0x0E  int8 RSSI（dBm，抓包实测 -87~-42，同组内极差 <=2 dB）
-	 *   +0x28  band（0 = 2.4 GHz，1 = 5 GHz）
-	 *   +0x2A  u16 中心频率 MHz（真实接收信道：切信道后有最长 ~22 ms 延迟）
+	 * d is the normalised 48-byte descriptor:
+	 *   +0x0E  s8 RSSI (dBm)
+	 *   +0x28  band (0 = 2.4 GHz, 1 = 5 GHz)
+	 *   +0x2A  u16 centre frequency in MHz (the real RX channel; lags a
+	 *          channel switch by up to ~22 ms)
 	 */
 #ifdef ZT9612_DEBUG
 	if (READ_ONCE(z->desc_dump)) {
@@ -1336,8 +1307,8 @@ v_done:
 	freq = get_unaligned_le16(d + 0x2A);
 	chan = freq ? ieee80211_get_channel(z->hw->wiphy, freq) : NULL;
 	if (!chan) {
-		/* 未注册的频段（例如 5G 尚未加进 wiphy）不能用，退回本次扫描信道，
-		 * 否则 mac80211 查不到 channel 会把这一帧丢掉。 */
+		/* a frequency outside the registered bands: use the scan channel,
+		 * or mac80211 drops the frame for want of a channel */
 		freq = READ_ONCE(z->scan_freq);
 		if (!freq)
 			freq = 2412;
@@ -1357,7 +1328,7 @@ static void zt_rx_complete(struct urb *urb)
 	int len = urb->actual_length;
 	u8 *rxb = urb->transfer_buffer;	/* one of rx_urbs buffers */
 
-	/* D9：卸载中（alive=0）不再碰任何缓冲，只回报回收完成 */
+	/* unloading (alive = 0): do not touch the buffers, only account the URB */
 	if (!READ_ONCE(z->alive)) {
 		if (atomic_dec_and_test(&z->rx_pending))
 			complete(&z->rx_done);
@@ -1375,7 +1346,7 @@ static void zt_rx_complete(struct urb *urb)
 			}
 		}
 
-		/* 观测：统计收到的帧类型（扫描期间才有意义） */
+		/* RX frame type statistics */
 		if (ftype == 0x0000)
 			z->rx_type_cnt[0]++;
 		else if (ftype == 0x0004)
@@ -1432,11 +1403,9 @@ static void zt_rx_complete(struct urb *urb)
 			wake_up_interruptible(&z->rx_wait);
 		}
 		/*
-		 * RX 注入不能只在扫描期间做：认证/关联/数据帧都要交给 mac80211。
-		 * 早期版本用 scan_active 门控，导致扫描之外收到的一切管理帧都被丢掉，
-		 * 表现为 iw connect 永远超时。
-		 * 但必须用"hw 已 start（netdev up）"门控（mac_started）：接口 down 时
-		 * mac80211 的 local->started=0，此时注帧会在 rx.c:5475 打 WARNING。
+		 * Every RX frame goes to mac80211 (auth / assoc / data too), but only
+		 * while the hw is started: with local->started = 0 mac80211 warns
+		 * for each injected frame.
 		 */
 		if (READ_ONCE(z->hw) && READ_ONCE(z->mac_started))
 			zt_rx_inject(z, rxb, len);
@@ -1446,9 +1415,8 @@ resubmit:
 		return;
 	} else {
 		/*
-		 * D9：停止 RX 时也要唤醒等待者。原实现只在 alive==0 时 complete()，
-		 * 于是设备正常但 RX 处于空闲（URB 在途等数据）时，zt_rx_stop() 会白等满
-		 * 2 秒并走到"泄漏实例"分支。
+		 * Wake the waiter when RX is being stopped too, not only on
+		 * disconnect, or zt_rx_stop() waits its full 2 s on idle URBs.
 		 */
 		if (atomic_dec_and_test(&z->rx_pending))
 			complete(&z->rx_done);
@@ -1494,11 +1462,12 @@ static int zt_rx_start(struct zt_dev *z)
 }
 
 /*
- * D9：停止 RX 时绝不做无界等待。设备挂死时 usb_kill_urb() 会永久阻塞在
- * 在途 URB 上，把卸载/拔出流程（甚至 xhci 内核线程）一起卡住 —— 现场表现
- * 为整机失联、只能硬重启。这里改为：poison（拒绝重投 + 异步 unlink）
- * 之后最多等 2 s 回收；超时就故意不释放，宁可泄漏也不 use-after-free。
- * 返回 0 表示可安全释放，-ETIMEDOUT 表示实例已泄漏（调用者不要再 free）。
+ * Never wait unbounded when stopping RX: on a hung device usb_kill_urb()
+ * blocks forever on an in-flight URB and takes unload / unplug (and the
+ * xhci thread) with it. Poison (no resubmit + async unlink), then wait up to
+ * 2 s; on timeout leak the instance rather than risk a use-after-free.
+ * Returns 0 if the URBs can be freed, -ETIMEDOUT if they were leaked (the
+ * caller must not free them).
  */
 static int zt_rx_stop(struct zt_dev *z)
 {
@@ -1530,9 +1499,6 @@ out:
 	return ret;
 }
 
-
-
-
 #ifdef ZT9612_DEBUG
 /*
  * Debug interfaces (make DEBUG=1). They hand raw bytes to the firmware or
@@ -1547,15 +1513,14 @@ out:
 #define ZT_TXRAW_MAX	8192	/* vendor tx_agg_max_len */
 
 /*
- * 调试通道（M3.4）：/dev/zt9612 上的 ioctl ZT_IOC_TXRAW
- * 用户态把"完整的 WLAN 帧"（含 8 字节头、不含补零）交进来，驱动原样发到 tx_ep。
- * 为什么不用 debugfs：本机 Secure Boot 打开时内核处于 lockdown=integrity，
- * lockdown 会拒绝写 debugfs（实测 EPERM），而 ioctl 路径不受影响。
+ * /dev/zt9612 ioctl ZT_IOC_TXRAW: user space passes a complete WLAN frame
+ * (8-byte header, no padding), sent as is to the TX endpoint. Unlike
+ * debugfs, this also works under lockdown=integrity (Secure Boot).
  */
 struct zt_txraw_req {
 	__u32 len;
 	__u32 pad;
-	__u64 data;		/* 用户态缓冲区指针 */
+	__u64 data;		/* user buffer */
 };
 
 #define ZT_IOC_TXRAW	_IOW('Z', 1, struct zt_txraw_req)
@@ -1590,9 +1555,8 @@ static long zt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 }
 
 /*
- * 调试通道：/sys/kernel/debug/zt9612/tx_raw
- * 用户态把"完整的 WLAN 帧"（含 8 字节头，不含任何补零）写进来，驱动原样发到 tx_ep。
- * 目的：M3.4 期间可以在不重新编译/加载模块的前提下批量试描述符与时序。
+ * debugfs tx_raw: a complete WLAN frame (8-byte header, no padding), sent as
+ * is to the TX endpoint.
  */
 static ssize_t zt_dbg_tx_write(struct file *f, const char __user *ubuf,
 			       size_t count, loff_t *ppos)
@@ -1679,7 +1643,6 @@ static const struct file_operations zt_dbg_bcn_fops = {
 	.write = zt_dbg_bcn_write,
 };
 
-
 /* debug: "IIII HEXBYTES" sends vendor message IIII, waits for IIII+1, logs the CFM */
 static ssize_t zt_dbg_vmsg_write(struct file *f, const char __user *ub, size_t n, loff_t *pos)
 {
@@ -1742,20 +1705,20 @@ static ssize_t zt_read(struct file *file, char __user *buf, size_t count, loff_t
 		return -ENODEV;
 
 	/*
-	 * 只等到"完整的一帧"再返回。早期实现只看 kfifo 里有没有 2 字节长度头，
-	 * 于是半帧（URB 分片）会让 read() 反复错位、每次都白等 3 秒。
+	 * Return only once a complete frame is in the fifo; a bare 2-byte length
+	 * header may belong to a frame still arriving in URB pieces.
 	 */
 	end = jiffies + msecs_to_jiffies(3000);
 	for (;;) {
 		if (kfifo_out_peek(&z->rx_fifo, hdr, 2) == 2) {
 			flen = get_unaligned_le16(hdr);
-			if (flen > ZT_RX_MAX_FRAME) {	/* 脏数据：丢掉长度头继续 */
+			if (flen > ZT_RX_MAX_FRAME) {	/* garbage: drop the length header */
 				if (kfifo_out(&z->rx_fifo, junk, 2) != 2)
 					return -EIO;
 				continue;
 			}
 			if (kfifo_len(&z->rx_fifo) >= (unsigned int)flen + 2)
-				break;			/* 完整帧到齐 */
+				break;			/* complete frame */
 		}
 		if (!READ_ONCE(z->alive))
 			return -ENODEV;
@@ -1771,7 +1734,7 @@ static ssize_t zt_read(struct file *file, char __user *buf, size_t count, loff_t
 	}
 
 	if (count < flen)
-		return -EINVAL;			/* 头不消费，调用方可以放大缓冲重试 */
+		return -EINVAL;			/* header left in place: retry with a larger buffer */
 	if (kfifo_out(&z->rx_fifo, hdr, 2) != 2)
 		return -EIO;
 	if (kfifo_to_user(&z->rx_fifo, buf, flen, &copied))
@@ -1839,7 +1802,6 @@ static const struct file_operations zt_fops = {	.owner = THIS_MODULE,
 
 static struct dentry *zt_dbg_root;
 
-
 static ssize_t zt_dbg_hist_read(struct file *f, char __user *ub, size_t n, loff_t *pos)
 {
 	struct zt_dev *z = f->private_data;
@@ -1899,7 +1861,7 @@ static void zt_dbg_init(struct zt_dev *z)
 	debugfs_create_u32("ackrep_cnt", 0400, zt_dbg_root, &z->ackrep_cnt);
 	debugfs_create_u32("bcn_cnt", 0400, zt_dbg_root, &z->bcn_cnt);
 	debugfs_create_u32("tx_frames", 0400, zt_dbg_root, (u32 *)&z->tx_frames);
-	/* r34：TXQ 唤醒链路计数（wake 回调次数 / tx_work 运行次数） */
+	/* mac80211 wake_tx_queue calls */
 	debugfs_create_ulong("txq_wakes", 0400, zt_dbg_root, &z->txq_wakes);
 #ifdef ZT9612_DEBUG
 	debugfs_create_file("tx_raw", 0200, zt_dbg_root, z, &zt_dbg_tx_fops);
@@ -1910,10 +1872,9 @@ static void zt_dbg_init(struct zt_dev *z)
 #endif
 }
 
-
-/* ================================================================== mac80211 (M3.1)
+/* ================================================================== mac80211
  *
- * 注册 wiphy / mac80211 接口 wlan0 与双频 band（M3.1）；TX/RX 数据面留到 M3.2。 */
+ * wiphy, bands and the mac80211 interface. */
 static struct ieee80211_channel zt_ch_2ghz[] = {
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1,  .max_power = 20 },
 	{ .band = NL80211_BAND_2GHZ, .center_freq = 2417, .hw_value = 2,  .max_power = 20 },
@@ -1957,11 +1918,10 @@ static struct ieee80211_supported_band zt_band_2ghz = {
 };
 
 /*
- * M3.6 5GHz：厂商一轮扫描覆盖的标准 20MHz 栅格 25 个信道（re/REPORT_5GHZ.md §1.3/§4.1）。
- * 速率表用纯 OFDM 6..54Mbps —— 依据是厂商 5G probe request 的 Supported Rates IE
- * = 0c 12 18 24 30 48 60 6c（同一份报告 §2.2）；2.4G 那份是 CCK/B + OFDM 混合。
- * DFS/NO_IR 标志不在这里写死：由 cfg80211 按当前监管域标注，扫描只做被动接收即可；
- * 主动探测（scan_probe=1/2）会跳过被标 NO_IR/RADAR 的信道。
+ * 5 GHz: the 25 standard 20 MHz channels the vendor scans. OFDM rates only,
+ * as in the vendor's 5 GHz probe request (Supported Rates 0c 12 18 24 30 48
+ * 60 6c). DFS / NO_IR flags come from cfg80211 and the regulatory domain;
+ * scanning is passive.
  */
 static struct ieee80211_channel zt_ch_5ghz[] = {
 	{ .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36,  .max_power = 20 },
@@ -2144,13 +2104,10 @@ static int zt_mac_start(struct ieee80211_hw *hw)
 	struct zt_dev *z = zt_from_hw(hw);
 
 	/*
-	 * M3.5：hw 已 start 才允许把 RX 帧交给 mac80211。
-	 * mac80211 的 ieee80211_rx_list() 里有
-	 *     if (!local->in_reconfig && !local->started) WARN(...)
-	 * （反汇编 + BTF 定位：rx.c:5475，字段 local->in_reconfig / local->started）
-	 * 而 local->started 正是在 drv_start/drv_stop 前后置位/清零的。
-	 * 我们原来的 RX 注入常开，接口 down（local->started=0）期间设备仍在送 beacon，
-	 * 于是每帧打一条 WARNING（实测 down 期间 6.6 条/秒，NM 活动时爆发、taint 内核）。
+	 * RX frames may go up only while the hw is started: ieee80211_rx_list()
+	 * warns when !local->in_reconfig && !local->started, and local->started
+	 * follows drv_start / drv_stop, while the device keeps sending beacons
+	 * when the interface is down.
 	 */
 	WRITE_ONCE(z->mac_started, true);
 	dev_info(&z->intf->dev, "mac80211: start\n");
@@ -2483,7 +2440,7 @@ static void zt_mac_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vi
 	mutex_unlock(&z->lock);
 }
 
-/* 切换信道：厂商格式的 12 字节参数（5 GHz 时首字段为 1）。 */
+/* set channel: vendor 12-byte parameters (first field 1 on 5 GHz) */
 /*
  * MM_SET_CHANNEL_REQ from a chandef, as the vendor ztop path builds it
  * (usbwifi_ndis650.sys FUN_140004ba8): { u8 band; u8 type (bw2chnl);
@@ -2514,20 +2471,9 @@ static int zt_set_chandef(struct zt_dev *z, const struct cfg80211_chan_def *cd)
 }
 
 /*
- * M3.3：把 mac80211 交下来的 skb 提交到 EP5-OUT。
- * 本内核（7.0）要求驱动必须实现 wake_tx_queue（TXQ 路径），而 wake_tx_queue 与 .tx
- * 都可能在软中断上下文里执行、不能直接 usb_bulk_msg()，所以两者都只做登记，
- * 真正的 USB 提交统一在 tx_work（进程上下文，可以睡眠）里做。
- */
-/*
- * v0.3 阶段 B：把发送结果告诉 mac80211。
- *
- * 本内核（7.0）里 `ieee80211_tx_status_irqsafe()` 会把 skb 交给 mac80211 处理并释放，
- * 因此**调用它之后不能再自己 free skb**（否则 double free）。
- * 关掉开关时必须自己释放，两条路都要保证 skb 只被释放一次。
- *
- * ack 的取值见 tx_status 参数的说明：只有每 N 帧一次的"乐观探测"标 true，
- * 其余如实标 false。
+ * Both .tx and .wake_tx_queue may run in softirq context and cannot call
+ * usb_bulk_msg(), so they only queue; tx_work (process context) does the
+ * USB submission.
  */
 
 /* FUN_1400720f8 + FUN_140009658: host id 1..31 for frames needing a firmware confirm */
@@ -3074,7 +3020,7 @@ static void zt_mac_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *
 	unsigned long flags;
 	int i;
 
-	WRITE_ONCE(z->txq_wakes, z->txq_wakes + 1);	/* r34: 每次回调都计 */
+	WRITE_ONCE(z->txq_wakes, z->txq_wakes + 1);
 	spin_lock_irqsave(&z->txq_lock, flags);
 	for (i = 0; i < z->txq_n; i++) {
 		if (z->txq_pend[i] == txq)
@@ -3087,7 +3033,7 @@ out:
 	schedule_work(&z->tx_work);
 }
 
-/* M3.3：mac80211 切信道时同步给固件，认证/关联帧才有正确的射频配置 */
+/* channel changes from mac80211 go to the firmware, so auth / assoc use the right radio setup */
 static int zt_mac_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 {
 	struct zt_dev *z = zt_from_hw(hw);
@@ -3123,18 +3069,11 @@ idle:
 }
 
 /*
- * 内核兼容层（6.17 的 op 签名变更）
- *
- * mac80211 在 6.17 给下面这些 op 加了 `int radio_idx` 参数：
- *   config / set_frag_threshold / set_rts_threshold / set_coverage_class /
- *   set_antenna / get_antenna
- * 6.12–6.16 的 `config` 是 `int (*config)(struct ieee80211_hw *hw, u32 changed)`，
- * 6.17 起才是 `(hw, int radio_idx, u32 changed)`。
- * 依据：内核 `include/net/mac80211.h` 的 v6.12 / v6.16 / v6.17 三个 tag 对比
- * （6.12 与 6.16 的 config 完全一致，变更发生在 6.17）。
- *
- * 本驱动只保留 6.17 形态的实现，旧内核上用一层转发适配，这样 dkms.conf 声明的
- * 6.12 编译下限才真正成立。除 config 外本驱动未实现其余几个受影响的 op。
+ * Kernel compatibility: mac80211 6.17 added an int radio_idx argument to
+ * config, set_frag_threshold, set_rts_threshold, set_coverage_class,
+ * set_antenna and get_antenna (include/net/mac80211.h, v6.16 vs v6.17).
+ * The driver implements the 6.17 form and wraps it for 6.12-6.16, so the
+ * 6.12 minimum in dkms.conf holds.
  */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
 static int zt_mac_config_compat(struct ieee80211_hw *hw, u32 changed)
@@ -3146,7 +3085,7 @@ static int zt_mac_config_compat(struct ieee80211_hw *hw, u32 changed)
 #define ZT_MAC_CONFIG_OP	zt_mac_config
 #endif
 
-/* M3.1：.tx 只登记不发送 —— 帧进 txq，真正的 usb_bulk_msg 在 zt_tx_work() 里做 */
+/* .tx only queues; zt_tx_work() sends */
 static void zt_mac_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,
 		      struct sk_buff *skb)
 {
@@ -3181,13 +3120,13 @@ static void zt_mac_configure_filter(struct ieee80211_hw *hw, unsigned int change
 	mutex_unlock(&z->lock);
 }
 
-/* ------------------------------------------------------------------ M3.2 扫描 */
+/* ------------------------------------------------------------------ scanning */
 
 /*
- * 扫描前置序列，逐步照抄厂商抓包（第 9 轮实测的时序）：
- *   SET_IDLE(0) → 0x0104(1) → SET_FILTER(98860215) → SET_FILTER(88860215)
- *   → 0x0104(0) → SET_IDLE(1) → SET_IDLE(0) → 0x0104(1) → SET_FILTER(98860215)
- * 每条都要等到对应 CFM 再发下一条。
+ * Scan preamble, step by step as the vendor sends it:
+ *   SET_IDLE(0) -> 0x0104(1) -> SET_FILTER(98860215) -> SET_FILTER(88860215)
+ *   -> 0x0104(0) -> SET_IDLE(1) -> SET_IDLE(0) -> 0x0104(1) -> SET_FILTER(98860215)
+ * Each waits for its CFM.
  */
 static int zt_scan_setup(struct zt_dev *z)
 {
@@ -3253,12 +3192,9 @@ static void zt_scan_work(struct work_struct *w)
 		}
 		memset(chan, 0, sizeof(chan));
 		/*
-		 * band 标志必须跟着频段走：厂商抓包里 81/81 条 SET_CHANNEL 都满足
-		 * band = (freq > 2500) ? 1 : 0（2484→0、5180→1，见 re/REPORT_5GHZ.md §1.1）。
-		 * 这里原先写死 0，等于给 5GHz 信道发"2.4GHz band + 5GHz 频率"这种自相矛盾的
-		 * 请求：固件照样回 CFM，却不会真的切过去，于是 5GHz 扫描永远 beacon=0、
-		 * 5GHz 关联无从发生（实测 2026-09-27；同一张卡在厂商 Windows 驱动下
-		 * 5GHz 可跑 13~18 Mbit/s）。zt_set_channel() 一直是对的，只有扫描循环漏了。
+		 * The band flag follows the frequency, band = (freq > 2500) ? 1 : 0,
+		 * in every vendor SET_CHANNEL; with a 2.4 GHz band and a 5 GHz
+		 * frequency the firmware confirms but does not switch.
 		 */
 		put_unaligned_le16(f > 2500 ? 1 : 0, chan + 0);
 		put_unaligned_le16(f, chan + 2);
@@ -3267,7 +3203,7 @@ static void zt_scan_work(struct work_struct *w)
 		WRITE_ONCE(z->scan_freq, f);
 		if (zt_cmd_fifo(z, 0x0010, chan, 12, 0x0011, 1000))
 			dev_warn(&z->intf->dev, "scan: 切换信道 %u 无 CFM\n", f);
-		msleep(20);			/* 让信道先稳定（厂商 SET_CHANNEL→TX 中位 16ms） */
+		msleep(20);			/* settle (vendor SET_CHANNEL -> TX median 16 ms) */
 		msleep(ZT_SCAN_DWELL_MS);
 	}
 	done = !aborted;
@@ -3278,7 +3214,7 @@ static void zt_scan_work(struct work_struct *w)
 	if (done) {
 		u8 v = 1;
 
-		zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000);	/* 回到 idle */
+		zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000);	/* back to idle */
 	}
 	if (READ_ONCE(z->alive)) {
 		u8 v = 0;	/* vendor sw_scan_complete: 0x0104{0}; fw beacons stop while 1 */
@@ -3293,7 +3229,7 @@ out:
 	mutex_unlock(&z->lock);
 
 	if (READ_ONCE(z->alive) && z->hw) {
-		/* 本内核（7.0）的签名是 cfg80211_scan_info，不是 bool */
+		/* takes a struct cfg80211_scan_info, not a bool */
 		struct cfg80211_scan_info info = { .aborted = aborted };
 
 		ieee80211_scan_completed(z->hw, &info);
@@ -3402,14 +3338,12 @@ static int zt_v_mac_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *
 	}
 }
 
-
 /* ================================================================== vendor control
  *
  * The ztop branch of the vendor's rwnx_send_* (usbwifi_ndis650.sys msg-ops table
  * 0x1400db770), one function per message, same packed layouts and IDs.  The
  * mac80211 ops below are the vendor's rwnx_ops_* (ops table 0x1400eb010).
  */
-
 
 /* FUN_14001eaec(dev, nonblock, msg, ..., wait, resp, rlen): CFM = id + 1 */
 static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
@@ -4185,10 +4119,10 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.config = ZT_MAC_CONFIG_OP,
 	.tx = zt_mac_tx,
 	.configure_filter = zt_mac_configure_filter,
-	/* 本内核把 TXQ 路径定为必选：alloc_hw 会检查 wake_tx_queue 是否存在 */
+	/* TXQ path is mandatory: alloc_hw checks for wake_tx_queue */
 	.wake_tx_queue = zt_mac_wake_tx_queue,
 	.bss_info_changed = zt_v_bss_info_changed,
-	/* M3.2：被动扫描（只听 beacon），probe request 的 TX 留到 M3.4 */
+	/* passive scan: listen for beacons, no probe requests */
 	.hw_scan = zt_mac_hw_scan,
 	.ampdu_action = zt_v_mac_ampdu_action,
 	.set_key = zt_v_mac_set_key,
@@ -4200,7 +4134,7 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.set_rts_threshold = zt_v_mac_set_rts,
 	.set_tim = zt_v_mac_set_tim,
 	.conf_tx = zt_v_mac_conf_tx,
-	/* 单信道 STA 场景：用 mac80211 提供的 chanctx 模拟实现 */
+	/* single channel: mac80211 chanctx emulation */
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,
 	.change_chanctx = ieee80211_emulate_change_chanctx,
@@ -4222,10 +4156,8 @@ static void zt_mac_register(struct zt_dev *z)
 	hw->sta_data_size = sizeof(struct zt_sta);
 
 	/*
-	 * 声明 RX RSSI 的单位是 dBm。mac80211 的 ieee80211_bss_info_update() 只在
-	 * 该标志存在时才把 rx_status->signal 换算成 mBm 交给 cfg80211，否则
-	 * data.signal 恒为 0，cfg80211 就不发 NL80211_BSS_SIGNAL_MBM，
-	 * 结果是 iw scan 里完全没有 "signal:" 行（实测过）。
+	 * RX signal is in dBm. ieee80211_bss_info_update() hands rx_status->signal
+	 * to cfg80211 only with this flag; without it scan results have no signal.
 	 */
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	/* "ztop_none_rc": firmware LMAC picks the rates */
@@ -4251,28 +4183,11 @@ static void zt_mac_register(struct zt_dev *z)
 		 ZT_TX_NSS, ZT_RX_NSS);
 	hw->wiphy->max_scan_ssids = 1;
 	hw->queues = 4;
-	/*
-	 * 接口 MTU 上限。
-	 *
-	 * 2026-09-26 实测教训（两次反转，记录在此避免重犯）：
-	 *   1) 一开以为是"设备只吃 ~1 KB 的帧"导致 TCP 大包停滞，于是把上限设成 900。
-	 *      后来查明真正的根因是 RX URB 缓冲只有 1024 字节（已改为 2048），
-	 *      修好后 MTU=1500 下下载完全正常，中位数约 4.2 Mbit/s，
-	 *      反而比 MTU=900 的约 3.2 Mbit/s 更高。
-	 *   2) 上限压到 900 还有一个严重后果：**IPv6 不可用**——IPv6 要求 MTU ≥1280，
-	 *      这也是 mac80211 的硬下限，接口拿不到 IPv6 地址。
-	 * 结论：不要给这块设备设非标准的 MTU 上限，保持 1500。
-	 * ping 在 payload >905 字节时失败是**另一个现象，已于 0.3.2 定案**：那是驱动
-	 * TX 侧的 988 字节帧长上限（请求帧被驱动丢掉），见文件头 ZT_TX_BUF_SIZE 注释；
-	 * 与 MTU 设置无关，也不影响 TCP 数据面。
-	 */
 	hw->max_mtu = ZT_MAX_MTU;
 	SET_IEEE80211_PERM_ADDR(hw, z->mac);
 	/*
-	 * D10 修复：必须设置 wiphy 的父设备。否则 wiphy_dev(wiphy) 为 NULL，
-	 * userspace 通过 ethtool 取驱动信息时 cfg80211_get_drvinfo() 会空指针崩溃
-	 * （实测 NetworkManager 在 wlan0 出现后立即触发，进程带关中断退出，导致整机
-	 *  用户态卡死、"能 ping 不能 SSH"）。
+	 * The wiphy needs its parent device, or cfg80211_get_drvinfo() (ethtool
+	 * driver info, queried by NetworkManager) dereferences NULL.
 	 */
 	SET_IEEE80211_DEV(hw, &z->intf->dev);
 
@@ -4290,12 +4205,11 @@ static void zt_mac_unregister(struct zt_dev *z)
 {
 	if (!z->hw)
 		return;
-	WRITE_ONCE(z->mac_started, false);	/* 注销后不再注帧，避免 race */
+	WRITE_ONCE(z->mac_started, false);	/* no RX into an unregistered hw */
 	ieee80211_unregister_hw(z->hw);
 	ieee80211_free_hw(z->hw);
 	z->hw = NULL;
 }
-
 
 /* ------------------------------------------------------------------ probe */
 
@@ -4324,7 +4238,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	z->rx_filter = zt_rx_filter(0);
 	init_waitqueue_head(&z->rx_wait);
 	init_completion(&z->rx_done);
-	z->alive = true;		/* 从这里开始才允许 USB IO */
+	z->alive = true;		/* USB I/O allowed from here on */
 	INIT_DELAYED_WORK(&z->hb_work, zt_hb_work);
 	INIT_WORK(&z->scan_work, zt_scan_work);
 	INIT_WORK(&z->tx_work, zt_tx_work);
@@ -4349,7 +4263,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		if (usb_endpoint_num(ep) == EP_IN_NUM && usb_endpoint_dir_in(ep) &&
 		    usb_endpoint_is_bulk_in(ep))
 			z->ep_in = ep->bEndpointAddress;
-		/* M3.4：EP5-OUT 是数据发送端点（抓包实测） */
+		/* EP5-OUT: frame TX */
 		if (usb_endpoint_num(ep) == EP_TX_NUM && usb_endpoint_dir_out(ep) &&
 		    usb_endpoint_is_bulk_out(ep))
 			z->ep_tx = ep->bEndpointAddress;
@@ -4426,7 +4340,7 @@ err_kfifo:
 	z->scan_aborted = true;
 	cancel_work_sync(&z->scan_work);
 	cancel_delayed_work_sync(&z->hb_work);
-	if (zt_rx_stop(z))		/* 泄漏实例，避免 use-after-free */
+	if (zt_rx_stop(z))		/* leaked, avoid use-after-free */
 		return ret;
 	kfifo_free(&z->rx_fifo);
 err:
@@ -4448,18 +4362,18 @@ static void zt_disconnect(struct usb_interface *intf)
 	if (!z)
 		return;
 
-	/* 顺序很重要（D9）：
-	 * 1) 先置 alive=0 —— 此后 zt_send/zt_recv/heartbeat 一律不再发起 USB IO；
-	 * 2) 停后台工作；
-	 * 3) 撤掉用户态与 mac80211 入口；
-	 * 4) 回收 RX URB（有界等待，见 zt_rx_stop）。
+	/* Order matters:
+	 * 1) alive = 0: zt_send / zt_recv / heartbeat start no more USB I/O;
+	 * 2) stop the background work;
+	 * 3) remove the user-space and mac80211 entry points;
+	 * 4) reap the RX URBs (bounded wait, see zt_rx_stop).
 	 */
 	WRITE_ONCE(z->alive, false);
 	z->scan_aborted = true;
-	cancel_work_sync(&z->scan_work);	/* 扫描可能正在切信道，先等它退出 */
+	cancel_work_sync(&z->scan_work);	/* the scan may be switching channels */
 	if (z->txe)
 		wake_up_all(&z->txe_wait);	/* zt_v_txe_get sees !alive */
-	cancel_work_sync(&z->tx_work);		/* 在途 TX 提交也要收尾 */
+	cancel_work_sync(&z->tx_work);		/* finish in-flight TX submission */
 	zt_v_txe_kill(z);
 	cancel_work_sync(&z->ba_work);
 	skb_queue_purge(&z->txq);
@@ -4467,7 +4381,7 @@ static void zt_disconnect(struct usb_interface *intf)
 	z->txq_n = 0;
 	spin_unlock_irq(&z->txq_lock);
 	cancel_delayed_work_sync(&z->hb_work);
-	wake_up_interruptible_all(&z->rx_wait);	/* 唤醒阻塞中的 read() */
+	wake_up_interruptible_all(&z->rx_wait);	/* wake blocked read() */
 
 #ifdef ZT9612_DEBUG
 	if (z->misc_ok) {
