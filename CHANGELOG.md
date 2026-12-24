@@ -9,6 +9,8 @@
 
 > 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
 
+## [0.4.0] - 2026-12-24
+
 ### RX depth and scan state
 
 - New parameter `msg_trace` (default 0, writable at run time) logs each firmware message the driver sends. KEY_ADD shows only its first 4 bytes, never the key.

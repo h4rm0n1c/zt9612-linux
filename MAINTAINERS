@@ -1,10 +1,11 @@
 ZT9612U USB WIFI DRIVER
-M:	Spkicn <Spkicn@users.noreply.github.com>
-L:	https://github.com/Spkicn/zt9612-linux/issues
-W:	https://github.com/Spkicn/zt9612-linux
+M:	h4rm0n1c <5162945+h4rm0n1c@users.noreply.github.com>
+R:	Spkicn <Spkicn@users.noreply.github.com> (original driver)
+L:	https://github.com/h4rm0n1c/zt9612-linux/issues
+W:	https://github.com/h4rm0n1c/zt9612-linux
 S:	Maintained
-Q:	https://github.com/Spkicn/zt9612-linux/blob/main/FAQ.md
-T:	git https://github.com/Spkicn/zt9612-linux.git
+Q:	https://github.com/h4rm0n1c/zt9612-linux/blob/main/FAQ.md
+T:	git https://github.com/h4rm0n1c/zt9612-linux.git
 
 F:	driver/
 F:	scripts/

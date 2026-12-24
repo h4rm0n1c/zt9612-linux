@@ -58,7 +58,7 @@ With DKMS directly:
 ```bash
 sudo dkms install .
 dkms status
-sudo dkms remove zt9612/0.3.2 --all
+sudo dkms remove zt9612/0.4.0 --all
 ```
 
 To build by hand:
