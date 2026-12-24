@@ -948,7 +948,7 @@ module_param(ack_rep, int, 0644);
 MODULE_PARM_DESC(ack_rep, "request firmware ACK reports (0x0211) for non-aggregated mgmt/null frames (default 1)");
 static int survey = 1;
 module_param(survey, int, 0644);
-MODULE_PARM_DESC(survey, "channel survey from the fw 0x020c reports (iw survey dump, hostapd ACS); also returns to the operating channel before SCAN_STATE 0 so the last scanned channel is reported");
+MODULE_PARM_DESC(survey, "channel survey from the fw 0x020c reports (iw survey dump, hostapd ACS)");
 static int hw_gcmp = 1;
 module_param(hw_gcmp, int, 0644);
 MODULE_PARM_DESC(hw_gcmp, "hand GCMP-128/256 and CCMP-256 keys to the firmware (codes 6/7/8; default 1)");
@@ -3364,15 +3364,31 @@ static void zt_scan_work(struct work_struct *w)
 		msleep(ZT_SCAN_DWELL_MS);
 	}
 	done = !aborted;
-	/* back to the operating channel while SCAN_STATE is still 1, so the fw
-	 * reports the last scanned channel too (mac80211's own retune comes later)
+	/*
+	 * Back to the operating channel. mac80211 never retunes after a hw scan:
+	 * __ieee80211_scan_completed -> ieee80211_hw_conf_chan compares against
+	 * the chanctx chandef, which a hw scan leaves unchanged, so without this
+	 * an associated station stays on the last scanned channel. Done while
+	 * SCAN_STATE is still 1, so the fw also reports that channel's survey.
 	 */
-	if (survey && READ_ONCE(z->alive) && z->hw && z->hw->conf.chandef.chan)
+	if (READ_ONCE(z->alive) && z->hw && z->hw->conf.chandef.chan)
 		zt_set_chandef(z, &z->hw->conf.chandef);
-	if (done) {
-		u8 v = 1;
+	/*
+	 * zt_scan_setup() woke the MAC with SET_IDLE(0); hand idle back to
+	 * mac80211, finished or aborted. The vendor never sends SET_IDLE here:
+	 * it scans in software and idle follows rwnx_ops_config. mac80211 does
+	 * not count a hw scan as activity (__ieee80211_recalc_idle), so
+	 * conf.flags is its own view: idle when unassociated, awake once a
+	 * channel context exists. A fixed SET_IDLE(1) here put an associated
+	 * station's receiver to sleep with nothing to wake it. z->lock orders
+	 * this against zt_mac_config's CHANGE_IDLE, so the last word is
+	 * mac80211's either way.
+	 */
+	if (READ_ONCE(z->alive) && z->hw) {
+		u8 v = !!(z->hw->conf.flags & IEEE80211_CONF_IDLE);
 
-		zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000);	/* back to idle */
+		if (zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000))
+			dev_warn(&z->intf->dev, "scan: MM_SET_IDLE(%u): no CFM\n", v);
 	}
 	if (READ_ONCE(z->alive)) {
 		u8 v = 0;	/* vendor sw_scan_complete: 0x0104{0}; fw beacons stop while 1 */

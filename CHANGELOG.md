@@ -19,6 +19,16 @@
   a read silently, is counted and logged, and debugfs gains `rx_pending`,
   `rx_urb_err`, `rx_resub_fail` and `rx_last_status`.
 
+- The end of a scan hands idle back to mac80211 instead of always sending
+  MM_SET_IDLE(1). mac80211 does not count a hardware scan as activity and
+  does not resend idle after one, so a scan while associated left the
+  station's MAC idle (deaf) with nothing to wake it. The vendor scans in
+  software and never sends SET_IDLE at scan end.
+- The scan always returns to the operating channel; it used to do so only
+  with `survey=1`. mac80211 does not retune after a hardware scan
+  (`ieee80211_hw_conf_chan` sees no change), so with `survey=0` an
+  associated station stayed on the last scanned channel.
+
 ### Fork: AP / monitor / vendor message layer, then cleanup (English)
 
 - Vendor control layer, TX descriptor and TX engine, A-MPDU / BA, firmware

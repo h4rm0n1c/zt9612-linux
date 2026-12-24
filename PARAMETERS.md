@@ -8,7 +8,7 @@ Each parameter falls back to a simpler, earlier behaviour. The defaults are the 
 |---|---|---|
 | `fw_bcn` | 1 | **1**: when an AP interface enables beaconing, the driver sends SET_IDLE 0 and SCAN_STATE (0x0104) 0, then pushes the beacon template whenever mac80211 changes it. The firmware transmits the beacons on its own TBTT. **0**: the host sends each beacon as a management frame from an hrtimer. |
 | `ack_rep` | 1 | Give non-aggregated management and null frames a host id, so that the firmware reports their ACK status (0x0211). With 0, those frames are reported at USB completion, without ACK information. |
-| `survey` | 1 | Keep the firmware's per-channel survey reports (0x020c: noise, time on channel, CCA busy time) for `iw survey dump` and hostapd ACS. The scan also returns to the operating channel before it ends, so the last channel is reported. With 0, there is no survey. |
+| `survey` | 1 | Keep the firmware's per-channel survey reports (0x020c: noise, time on channel, CCA busy time) for `iw survey dump` and hostapd ACS. The scan returns to the operating channel before it ends either way, so the last channel is reported too. With 0, there is no survey. |
 | `hw_gcmp` | 1 | Hand GCMP-128, GCMP-256 and CCMP-256 keys to the firmware (KEY_ADD codes 6/7/8). If the firmware refuses a key (this MAC refuses GCMP), mac80211 encrypts in software. With 0, those ciphers always use software. |
 | `rx_urbs` | 384 | Bulk-IN reads kept in flight, 8 to 384, set at load time. The vendor driver posts one read per RX buffer, 384 of them. The firmware stops receiving, ACKs included, while fewer than 4 reads are free. Each read holds a 16 KB buffer, so 384 reads take about 6 MB per adapter; a smaller board can use, for example, `rx_urbs=64`. |
 
