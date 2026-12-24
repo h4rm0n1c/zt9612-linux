@@ -100,9 +100,10 @@ follow the same pattern; never wait unbounded in `usb_kill_urb()`.
 
 ## Parameters
 
-Four load-time parameters, each an escape hatch back to an already-exercised
+Load-time parameters, each an escape hatch back to an already-exercised
 behaviour: `fw_bcn`, `ack_rep`, `survey`, `hw_gcmp`; and `rx_urbs`, the RX
-read depth for memory-constrained systems (see `PARAMETERS.md`).
+read depth for memory-constrained systems; and `msg_trace`, a diagnostic
+log of the firmware messages sent (see `PARAMETERS.md`).
 New behaviour goes in as the default only after it has been tested on
 hardware; add a parameter only if there is a real reason to switch it off.
 When parameters change, update `PARAMETERS.md`, `zt9612.conf` and the

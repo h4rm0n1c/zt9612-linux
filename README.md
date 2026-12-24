@@ -69,7 +69,7 @@ sudo dmesg | grep zt9612              # MAC, "firmware loaded", "mac80211 regist
 
 ## Module parameters
 
-There are five parameters. Their defaults give the normal behaviour. See [PARAMETERS.md](PARAMETERS.md).
+There are six parameters. Their defaults give the normal behaviour. See [PARAMETERS.md](PARAMETERS.md).
 
 | Parameter | Default | Purpose |
 |---|---|---|
@@ -78,6 +78,7 @@ There are five parameters. Their defaults give the normal behaviour. See [PARAME
 | `survey` | 1 | Channel survey from the firmware reports (`iw survey dump`, ACS) |
 | `hw_gcmp` | 1 | Offer GCMP-128/256 and CCMP-256 keys to the firmware before falling back to software |
 | `rx_urbs` | 384 | Bulk-IN reads kept in flight (8 to 384, about 16 KB each) |
+| `msg_trace` | 0 | Log each firmware message sent (diagnostics; key bytes never logged) |
 
 ## Compatibility
 

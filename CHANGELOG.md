@@ -11,6 +11,9 @@
 
 ### RX depth and scan state
 
+- New parameter `msg_trace` (default 0, writable at run time) logs each firmware message the driver sends. KEY_ADD shows only its first 4 bytes, never the key.
+- RSSI: the firmware reports 0 or +1 dBm for a transmitter a few centimetres away. A positive value wraps mac80211's unsigned signal average (`signal avg 122`), so the reported signal is now clamped to -1 dBm at most.
+
 - RX keeps 384 bulk-IN reads in flight, as the vendor driver does
   (`mac_cfg->rx_buf_cnt` = 0x180), instead of 16. The firmware stops
   receiving, ACKs included, while fewer than 4 reads are free

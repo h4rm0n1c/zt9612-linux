@@ -23,6 +23,7 @@
 - **Repeated `rmmod` / `insmod` can leak an instance.** When the device does not complete its in-flight bulk-IN reads, unload waits 2 s and then leaks the URBs rather than risk a use-after-free (`rx urbs not reaped in 2 s`). Replug the adapter before loading again.
 - **The firmware must be loaded right after the mode switch.** The ROM accepts it for a few seconds only. Use the udev setup (`scripts/setup-mode-switch.sh`) together with `install-driver.sh --enable-autoload`.
 - **The `iw link` TX bitrate is the firmware's current rate** (0x0601 report, once a second), not a per-frame value.
+- **Two adapters a few centimetres apart overload each other's receivers.** Each hears the other at about 0 dBm, even with TX power at 0 dBm. In a 20-boot 2.4 GHz WPA2 loop with both dongles side by side, 2 to 3 boots fail the first association: the association response is late, so hostapd runs the 4-way handshake twice with different ANonces (`invalid MIC in msg 2/4`), or EAPOL arrives before association completes. Once a link is up, it stays clean. A fingerprint of the firmware's boot calibration (temperature, fallback values, failure flags) showed nothing different on the failing boots. Keep test adapters at least 1-2 m apart or use a USB extension cable. The same driver at a normal distance from an AirPort Extreme passed 40/40 and 20/20.
 - **Not supported:** Bluetooth, 160 MHz, mesh. WPA2-Enterprise has not been tested.
 
 ## Reporting a problem

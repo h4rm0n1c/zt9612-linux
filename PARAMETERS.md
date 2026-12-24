@@ -11,6 +11,7 @@ Each parameter falls back to a simpler, earlier behaviour. The defaults are the 
 | `survey` | 1 | Keep the firmware's per-channel survey reports (0x020c: noise, time on channel, CCA busy time) for `iw survey dump` and hostapd ACS. The scan returns to the operating channel before it ends either way, so the last channel is reported too. With 0, there is no survey. |
 | `hw_gcmp` | 1 | Hand GCMP-128, GCMP-256 and CCMP-256 keys to the firmware (KEY_ADD codes 6/7/8). If the firmware refuses a key (this MAC refuses GCMP), mac80211 encrypts in software. With 0, those ciphers always use software. |
 | `rx_urbs` | 384 | Bulk-IN reads kept in flight, 8 to 384, set at load time. The vendor driver posts one read per RX buffer, 384 of them. The firmware stops receiving, ACKs included, while fewer than 4 reads are free. Each read holds a 16 KB buffer, so 384 reads take about 6 MB per adapter; a smaller board can use, for example, `rx_urbs=64`. |
+| `msg_trace` | 0 | Diagnostics, writable at run time. **1**: log every firmware message the driver sends (`msg 0xNNNN len L: <bytes>`): the message id, length and first 16 parameter bytes. KEY_ADD (0x0024) logs only its first 4 bytes (interface, station, key index, key length), never the key. Heartbeats (0x05c2) are skipped. |
 
 Example `/etc/modprobe.d/zt9612.conf`:
 

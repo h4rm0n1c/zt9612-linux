@@ -357,6 +357,10 @@ static u16 zt_xor16(const u8 *p, size_t len)
 	return cs;
 }
 
+static bool msg_trace;
+module_param(msg_trace, bool, 0644);
+MODULE_PARM_DESC(msg_trace, "log every firmware message sent: id, length and the first 16 parameter bytes (KEY_ADD: first 4 only, never key material; heartbeats skipped)");
+
 static int zt_send(struct zt_dev *z, u16 type, const u8 *payload, u16 hlen)
 {
 	int ret, sent = 0;
@@ -366,6 +370,17 @@ static int zt_send(struct zt_dev *z, u16 type, const u8 *payload, u16 hlen)
 		return -ENODEV;
 	if (total > MAX_FRAME)
 		return -EINVAL;
+	/* lmac_msg { u16 id; u16 dest; u16 src; u16 param_len; params } */
+	if (msg_trace && type == T_IPC && hlen >= 8 &&
+	    get_unaligned_le16(payload) != 0x05c2) {
+		u16 id = get_unaligned_le16(payload);
+		/* KEY_ADD: only { vif, sta_idx, key_idx, key_len }, never the key */
+		int show = min_t(int, hlen - 8, id == 0x0024 ? 4 : 16);
+
+		dev_info(&z->intf->dev, "msg %#06x len %u: %*ph\n", id,
+			 get_unaligned_le16(payload + 6), show, payload + 8);
+	}
+
 	memcpy(z->tx, "WLAN", 4);
 	z->tx[4] = hlen & 0xff;
 	z->tx[5] = hlen >> 8;
@@ -1361,7 +1376,14 @@ v_done:
 		}
 		st->bw = bw == 1 ? RATE_INFO_BW_40 : bw == 2 ? RATE_INFO_BW_80 :
 			 bw == 3 ? RATE_INFO_BW_160 : RATE_INFO_BW_20;
-		rssi = (s8)v[5];
+		/*
+		 * rssi1 reaches 0 / +1 dBm from a transmitter a few cm away
+		 * (measured, two adapters side by side). mac80211 averages
+		 * -signal in an unsigned EWMA, so a positive value wraps it
+		 * (station dump "signal avg: 122"). The receiver is saturated
+		 * there anyway: report -1 dBm.
+		 */
+		rssi = min_t(s8, (s8)v[5], -1);
 		st->chains = v[1] & 0xf;
 		for (c = 0; c < 4; c++)
 			if (st->chains & BIT(c))
