@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+- TESTING.md: how 0.4.0 was tested, the results and the gaps.
+
 > 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
 
 ## [0.4.0] - 2026-12-24

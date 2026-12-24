@@ -9,7 +9,7 @@ Contributions are welcome. Please read this page first, especially
 |---|---|---|
 | High | Test on real hardware and post dmesg | Different hosts, kernels and USB controllers; failures are as useful as successes |
 | High | Interoperability reports | Real APs, phones and laptops as peers, in both STA and AP mode, 2.4 and 5 GHz, WPA2/WPA3 |
-| High | Intermittent WPA2 data stall | Seen occasionally in VM testing: associated and authorized, then no data and repeated re-association. Logs from a reproduction help most |
+| High | Cover the gaps in [TESTING.md](TESTING.md) | Physical installs, other kernels at run time, ARM hosts, WPA3, phones and laptops as peers |
 | Medium | Kernel coverage | The driver is tested on 6.12; CI builds other versions but nothing runs them |
 | Medium | Real-hardware udev flow | `scripts/setup-mode-switch.sh` (udev rule + `zt9612-firstplug@.service`) has not been tested on a normal distribution yet |
 | Low | Docs and scripts | Typos, dead links, compatibility notes |

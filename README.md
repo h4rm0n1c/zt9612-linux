@@ -101,6 +101,7 @@ The default build leaves them out. A malformed message is a fatal firmware asser
 |---|---|
 | [INSTALL.md](INSTALL.md) | Installation, Secure Boot / MOK, DKMS, checks |
 | [PARAMETERS.md](PARAMETERS.md) | Module parameters, debugfs, debug build |
+| [TESTING.md](TESTING.md) | How each release was tested, results, and what is not tested yet |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Known issues, recovery from a hung adapter, bug reports |
 | [FAQ.md](FAQ.md) | Common questions |
 | [CHANGELOG.md](CHANGELOG.md) | Change history |
