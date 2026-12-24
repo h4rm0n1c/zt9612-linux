@@ -9,6 +9,16 @@
 
 > 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
 
+### RX depth and scan state
+
+- RX keeps 384 bulk-IN reads in flight, as the vendor driver does
+  (`mac_cfg->rx_buf_cnt` = 0x180), instead of 16. The firmware stops
+  receiving, ACKs included, while fewer than 4 reads are free
+  (`macif_rx_room`). New parameter `rx_urbs` (8 to 384) for smaller
+  systems; 384 reads take about 6 MB. A failed resubmit, which used to drop
+  a read silently, is counted and logged, and debugfs gains `rx_pending`,
+  `rx_urb_err`, `rx_resub_fail` and `rx_last_status`.
+
 ### Fork: AP / monitor / vendor message layer, then cleanup (English)
 
 - Vendor control layer, TX descriptor and TX engine, A-MPDU / BA, firmware

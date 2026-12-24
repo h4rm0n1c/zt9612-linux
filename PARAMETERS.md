@@ -2,7 +2,7 @@
 
 ## Module parameters
 
-Each parameter falls back to a simpler, earlier behaviour. The defaults are the normal behaviour. All four parameters can be read in `/sys/module/zt9612/parameters/`. A change takes effect at the next use (beacon enable, frame, scan, key), not retroactively. Setting them at load time is simplest. See [zt9612.conf](zt9612.conf).
+Each parameter falls back to a simpler, earlier behaviour. The defaults are the normal behaviour. All parameters can be read in `/sys/module/zt9612/parameters/`. A change takes effect at the next use (beacon enable, frame, scan, key), not retroactively. Setting them at load time is simplest. See [zt9612.conf](zt9612.conf).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -10,6 +10,7 @@ Each parameter falls back to a simpler, earlier behaviour. The defaults are the 
 | `ack_rep` | 1 | Give non-aggregated management and null frames a host id, so that the firmware reports their ACK status (0x0211). With 0, those frames are reported at USB completion, without ACK information. |
 | `survey` | 1 | Keep the firmware's per-channel survey reports (0x020c: noise, time on channel, CCA busy time) for `iw survey dump` and hostapd ACS. The scan also returns to the operating channel before it ends, so the last channel is reported. With 0, there is no survey. |
 | `hw_gcmp` | 1 | Hand GCMP-128, GCMP-256 and CCMP-256 keys to the firmware (KEY_ADD codes 6/7/8). If the firmware refuses a key (this MAC refuses GCMP), mac80211 encrypts in software. With 0, those ciphers always use software. |
+| `rx_urbs` | 384 | Bulk-IN reads kept in flight, 8 to 384, set at load time. The vendor driver posts one read per RX buffer, 384 of them. The firmware stops receiving, ACKs included, while fewer than 4 reads are free. Each read holds a 16 KB buffer, so 384 reads take about 6 MB per adapter; a smaller board can use, for example, `rx_urbs=64`. |
 
 Example `/etc/modprobe.d/zt9612.conf`:
 
@@ -27,6 +28,7 @@ options zt9612 fw_bcn=1 ack_rep=1 survey=1 hw_gcmp=1
 | `txe_xfers`, `txe_units`, `txe_multi`, `txe_err` | TX engine USB transfers, frames, multi-frame transfers, errors |
 | `ackrep_cnt`, `bcn_cnt`, `bcnloss_cnt` | ACK reports, beacon frames / templates sent by the host, connection-loss indications |
 | `rx_multi`, `rx_t0000` ... `rx_tother`, `rx_tlast` | RX transfers by WLAN type |
+| `rx_pending`, `rx_urb_err`, `rx_resub_fail`, `rx_last_status` | Bulk-IN reads in flight now, reads completed with an error, failed resubmits (each leaves one read fewer in flight), the last error status |
 | `rx_v_drop_fcs`, `_decr`, `_unenc`, `_type` | RX frames dropped by FCS, decrypt error, clear-but-protected, unknown cipher |
 | `ipc_hist` | Count per device-to-host message id (task << 8 \| index). Write anything to clear it. |
 

@@ -77,7 +77,16 @@
 #define ZT_MAX_MTU	1500
 #define RX_FIFO_SIZE	(64 * 1024)
 #define HB_INTERVAL_MS	5000
-#define ZT_RX_URBS	16		/* bulk-IN reads kept in flight (vendor pool 0x180) */
+/*
+ * Bulk-IN reads kept in flight. The vendor posts one read per RX buffer, up to
+ * mac_cfg->rx_buf_cnt = 0x180 (both mac_cfg tables, asserted <= RX_URB_POOL_CNT
+ * in FUN_1400750d0). The firmware stops receiving -- ACKs included -- while
+ * fewer than 4 reads are free (macif_rx_room 0x610e5ad2, stat 0x610fc340+0x70).
+ */
+#define ZT_RX_URBS	0x180
+static int rx_urbs = ZT_RX_URBS;
+module_param(rx_urbs, int, 0444);
+MODULE_PARM_DESC(rx_urbs, "bulk-IN reads kept in flight, 8..384 (default 384 as the vendor; each holds a 16 KB buffer)");
 
 /* scanning */
 #define ZT_MAX_SCAN_CH	48		/* 2.4 GHz 14 + 5 GHz 25; the vendor scans 39 channels */
@@ -230,6 +239,8 @@ struct zt_dev {
 	unsigned long		txq_wakes;
 	u32			txe_xfers, txe_units, txe_multi, txe_err;
 	u32			ackrep_cnt, bcn_cnt, bcnloss_cnt, rx_multi;
+	u32			rx_urb_err, rx_resub_fail;
+	s32			rx_last_status;
 	/* fcs, decr_err, protected-but-clear, bad decr_type */
 	u32			rx_v_drop[4];
 	unsigned long		rx_beacons, rx_probe_resp;
@@ -355,7 +366,6 @@ static int zt_send(struct zt_dev *z, u16 type, const u8 *payload, u16 hlen)
 		return -ENODEV;
 	if (total > MAX_FRAME)
 		return -EINVAL;
-
 	memcpy(z->tx, "WLAN", 4);
 	z->tx[4] = hlen & 0xff;
 	z->tx[5] = hlen >> 8;
@@ -1390,6 +1400,10 @@ static void zt_rx_complete(struct urb *urb)
 			complete(&z->rx_done);
 		return;
 	}
+	if (urb->status) {
+		z->rx_urb_err++;
+		z->rx_last_status = urb->status;
+	}
 	if (urb->status == 0 && len >= 8 && !memcmp(rxb, "WLAN", 4)) {
 		u16 flen = (u16)len;
 		u16 ftype = get_unaligned_le16(rxb + 6);
@@ -1465,8 +1479,16 @@ static void zt_rx_complete(struct urb *urb)
 			zt_rx_inject(z, rxb, len);
 	}
 resubmit:
-	if (READ_ONCE(z->rx_running) && !usb_submit_urb(urb, GFP_ATOMIC))
-		return;
+	if (READ_ONCE(z->rx_running)) {
+		int err = usb_submit_urb(urb, GFP_ATOMIC);
+
+		if (!err)
+			return;
+		/* one read fewer in flight; below 4 the firmware stops receiving */
+		z->rx_resub_fail++;
+		dev_warn_ratelimited(&z->intf->dev, "rx resubmit failed: %d (%d in flight)\n",
+				     err, atomic_read(&z->rx_pending) - 1);
+	}
 	/*
 	 * Wake the waiter when RX is being stopped too, not only on
 	 * disconnect, or zt_rx_stop() waits its full 2 s on idle URBs.
@@ -1482,7 +1504,7 @@ resubmit:
  */
 static int zt_rx_start(struct zt_dev *z)
 {
-	int i, n = ZT_RX_URBS;
+	int i, n = clamp(rx_urbs, 8, ZT_RX_URBS);
 
 	z->rx_n = 0;
 	init_completion(&z->rx_done);
@@ -1917,6 +1939,10 @@ static void zt_dbg_init(struct zt_dev *z)
 	if (IS_ERR(zt_dbg_root))
 		return;
 	debugfs_create_u32("rx_multi", 0400, zt_dbg_root, &z->rx_multi);
+	debugfs_create_atomic_t("rx_pending", 0400, zt_dbg_root, &z->rx_pending);
+	debugfs_create_u32("rx_urb_err", 0400, zt_dbg_root, &z->rx_urb_err);
+	debugfs_create_u32("rx_resub_fail", 0400, zt_dbg_root, &z->rx_resub_fail);
+	debugfs_create_u32("rx_last_status", 0400, zt_dbg_root, (u32 *)&z->rx_last_status);
 	debugfs_create_u32("txe_xfers", 0400, zt_dbg_root, &z->txe_xfers);
 	debugfs_create_u32("txe_units", 0400, zt_dbg_root, &z->txe_units);
 	debugfs_create_u32("txe_multi", 0400, zt_dbg_root, &z->txe_multi);
