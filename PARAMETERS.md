@@ -37,6 +37,8 @@ options zt9612 fw_bcn=1 ack_rep=1 survey=1 hw_gcmp=1
 
 These interfaces send raw bytes to the firmware or change what it accepts. A malformed message is a fatal firmware assert, and the adapter drops back to disc mode. For that reason they are only built with `make -C driver DEBUG=1` (`-DZT9612_DEBUG`).
 
+The driver refuses, on every path including these, the messages that write eFuse (one-time programmable, so permanent): WR_LOGIC_EFUSE 0x0484, WR_PHYSICAL_EFUSE 0x0488, EFUSE_SET 0x048c, and WR_WIFI_REG 0x0442 / WR_WIFI_MEM 0x044a into the eFuse controller (0x2000c000..0x2000cfff). It also refuses FORCE_IDLE 0x0300 and RRM_CFG_RATE_INFO 0x0500, which leave the firmware unusable until a power cycle. The write returns `-EPERM`.
+
 | Interface | Meaning |
 |---|---|
 | `/dev/zt9612-N` `write()` | A complete `WLAN` frame (`"WLAN" + u16 hlen + u16 type + payload`) is sent as is to EP8 (control) |

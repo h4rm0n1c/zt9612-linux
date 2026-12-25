@@ -361,6 +361,41 @@ static bool msg_trace;
 module_param(msg_trace, bool, 0644);
 MODULE_PARM_DESC(msg_trace, "log every firmware message sent: id, length and the first 16 parameter bytes (KEY_ADD: first 4 only, never key material; heartbeats skipped)");
 
+/*
+ * Firmware messages the driver never sends, whoever asks (debug interfaces
+ * included). eFuse is one-time programmable, so a write is permanent:
+ *   WR_LOGIC_EFUSE 0x0484, WR_PHYSICAL_EFUSE 0x0488, EFUSE_SET 0x048c
+ *   (gated in the firmware only by MP_MODE, fw 0x610fc360)
+ *   WR_WIFI_REG 0x0442 / WR_WIFI_MEM 0x044a {u32 addr, u32 len, data} into
+ *   the eFuse controller at 0x2000c000, which bypasses that gate
+ * plus FORCE_IDLE 0x0300 and RRM_CFG_RATE_INFO 0x0500, which leave the
+ * firmware unusable until a power cycle.
+ */
+#define ZT_EFUSE_CTRL		0x2000c000
+#define ZT_EFUSE_CTRL_END	0x2000d000
+
+static bool zt_msg_forbidden(const u8 *msg, size_t len)
+{
+	u32 addr, n;
+	u16 id;
+
+	if (len < 8)
+		return false;
+	id = get_unaligned_le16(msg);
+	switch (id) {
+	case 0x0484: case 0x0488: case 0x048c:
+	case 0x0300: case 0x0500:
+		return true;
+	case 0x0442: case 0x044a:
+		if (len < 16)
+			return true;	/* refuse what cannot be checked */
+		addr = get_unaligned_le32(msg + 8);
+		n = id == 0x0442 ? 4 : min_t(u32, get_unaligned_le32(msg + 12), 16);
+		return addr < ZT_EFUSE_CTRL_END && (u64)addr + max_t(u32, n, 1) > ZT_EFUSE_CTRL;
+	}
+	return false;
+}
+
 static int zt_send(struct zt_dev *z, u16 type, const u8 *payload, u16 hlen)
 {
 	int ret, sent = 0;
@@ -370,6 +405,11 @@ static int zt_send(struct zt_dev *z, u16 type, const u8 *payload, u16 hlen)
 		return -ENODEV;
 	if (total > MAX_FRAME)
 		return -EINVAL;
+	if (type == T_IPC && zt_msg_forbidden(payload, hlen)) {
+		dev_warn_ratelimited(&z->intf->dev, "refusing firmware message %#06x\n",
+				     get_unaligned_le16(payload));
+		return -EPERM;
+	}
 	/* lmac_msg { u16 id; u16 dest; u16 src; u16 param_len; params } */
 	if (msg_trace && type == T_IPC && hlen >= 8 &&
 	    get_unaligned_le16(payload) != 0x05c2) {
@@ -1608,6 +1648,13 @@ out:
  */
 #define ZT_TXRAW_MAX	8192	/* vendor tx_agg_max_len */
 
+/* a complete "WLAN" frame from user space: check it if it carries a message */
+static bool zt_frame_forbidden(const u8 *f, size_t len)
+{
+	return len >= 8 && get_unaligned_le16(f + 6) == T_IPC &&
+	       zt_msg_forbidden(f + 8, len - 8);
+}
+
 /*
  * /dev/zt9612-N ioctl ZT_IOC_TXRAW: user space passes a complete WLAN frame
  * (8-byte header, no padding), sent as is to the TX endpoint. Unlike
@@ -1639,6 +1686,10 @@ static long zt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	buf = memdup_user((void __user *)(unsigned long)req.data, req.len);
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
+	if (zt_frame_forbidden(buf, req.len)) {
+		kfree(buf);
+		return -EPERM;
+	}
 	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
 			   buf, (int)req.len, &sent, 1000);
 	kfree(buf);
@@ -1668,6 +1719,10 @@ static ssize_t zt_dbg_tx_write(struct file *f, const char __user *ubuf,
 	buf = memdup_user(ubuf, count);
 	if (IS_ERR(buf))
 		return PTR_ERR(buf);
+	if (zt_frame_forbidden(buf, count)) {
+		kfree(buf);
+		return -EPERM;
+	}
 	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, EP_TX_NUM),
 			   buf, (int)count, &sent, 1000);
 	kfree(buf);
@@ -1884,6 +1939,10 @@ static ssize_t zt_write(struct file *file, const char __user *buf, size_t count,
 	if (memcmp(tmp, "WLAN", 4)) {
 		kfree(tmp);
 		return -EINVAL;
+	}
+	if (zt_frame_forbidden(tmp, count)) {
+		kfree(tmp);
+		return -EPERM;
 	}
 	mutex_lock(&z->lock);
 	ret = usb_bulk_msg(z->udev, usb_sndbulkpipe(z->udev, z->ep_out),

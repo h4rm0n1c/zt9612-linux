@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+- Every send path, the `DEBUG=1` raw interfaces included, refuses the firmware messages that write eFuse (permanent): the three eFuse write messages, and raw register or memory writes into the eFuse controller, which bypass the firmware's own MP_MODE gate. FORCE_IDLE 0x0300 and RRM_CFG_RATE_INFO 0x0500 are refused too.
+
 - TESTING.md: how 0.4.0 was tested, the results and the gaps.
 
 > 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。

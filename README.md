@@ -93,7 +93,7 @@ There are six parameters. Their defaults give the normal behaviour. See [PARAMET
 - `/dev/zt9612-N` (one per adapter): raw "WLAN" frames and the `ZT_IOC_TXRAW` ioctl
 - debugfs `tx_raw`, `vmsg`, `rx_filter_or`, `desc_dump` and `bcn_kick`
 
-The default build leaves them out. A malformed message is a fatal firmware assert, and it drops the adapter back to disc mode. The read-only counters (`txe_*`, `rx_v_drop_*`, `ackrep_cnt`, `ipc_hist`, ...) are always in `/sys/kernel/debug/ieee80211/phyN/zt9612/`, one directory per adapter.
+The default build leaves them out. Even in the debug build, the driver refuses messages that would write the chip's eFuse, which is permanent (see [PARAMETERS.md](PARAMETERS.md)). A malformed message is a fatal firmware assert, and it drops the adapter back to disc mode. The read-only counters (`txe_*`, `rx_v_drop_*`, `ackrep_cnt`, `ipc_hist`, ...) are always in `/sys/kernel/debug/ieee80211/phyN/zt9612/`, one directory per adapter.
 
 ## Documentation
 
