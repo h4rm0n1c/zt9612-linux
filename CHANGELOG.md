@@ -7,11 +7,24 @@
 
 ## [Unreleased]
 
+> 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
+
+## [0.4.1] - 2026-12-25
+
+### WPA3 and management frame protection
+
+- WPA3-SAE and 802.11w (PMF) work, as AP and as station, in WPA3-only and WPA2/WPA3 transition networks. The driver now sets `MFP_CAPABLE`. Without it, mac80211 removed the BIP ciphers and hostapd and wpa_supplicant could not enable PMF.
+- The firmware has no BIP engine (it refuses the AES-CMAC key), so mac80211 does BIP in software. Unicast protected management frames are encrypted by mac80211 too (`IEEE80211_KEY_FLAG_SW_MGMT_TX`), and on receive, one the hardware did not decrypt is passed to mac80211 instead of being dropped as unencrypted. Data frames stay in hardware.
+- CQM RSSI events (`iw dev wlan0 cqm rssi`, wpa_supplicant `bgscan`) now reach user space. The driver set beacon filtering without `SUPPORTS_CQM_RSSI`, so mac80211 refused the threshold, and the firmware's crossing reports (0x0203) were dropped. The firmware reports crossings only: each new threshold starts from "above", so a signal already below it gives one "below" event, and a signal already above it gives none until it has fallen below once.
+
+### Safety
+
 - Every send path, the `DEBUG=1` raw interfaces included, refuses the firmware messages that write eFuse (permanent): the three eFuse write messages, and raw register or memory writes into the eFuse controller, which bypass the firmware's own MP_MODE gate. FORCE_IDLE 0x0300 and RRM_CFG_RATE_INFO 0x0500 are refused too.
 
-- TESTING.md: how 0.4.0 was tested, the results and the gaps.
+### Documentation
 
-> 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
+- TESTING.md: how each release was tested, the results and the gaps. WPA3 results added.
+- README: the adapter has no Bluetooth interface; its firmware only does Bluetooth coexistence.
 
 ## [0.4.0] - 2026-12-24
 

@@ -1,6 +1,6 @@
 # Testing
 
-This page describes how 0.4.0 was tested, and what was not tested. Every number here comes from a test log.
+This page describes how 0.4.0 and 0.4.1 were tested, and what was not tested. Every number here comes from a test log.
 
 ## Test setup
 
@@ -26,6 +26,43 @@ One adapter runs hostapd as the AP, the other wpa_supplicant as the station.
 | 384 RX reads (pre-release) | 5 GHz, WPA2-CCMP | 15 | 15 | 0% ping loss on every run |
 | pre-release, side by side | 2.4 GHz, WPA2-CCMP | 20 / 20 / 20 | 18 / 17 / 18 | Failures traced to receiver overload, see below |
 | pre-release | 5 GHz, HE (802.11ax) 80 MHz, CCMP-256 | spot checks | pass | HE-MCS7, 2 spatial streams. hostapd automatic channel selection (ACS) also passes |
+
+### WPA3 (0.4.1)
+
+Same setup and pass criteria. In addition, each run checks that the AP lists the station with MFP, and that the driver's drop counters for undecryptable and unexpectedly unencrypted frames stay at 0 on both adapters. Then hostapd is stopped, and the station must report the AP's deauthentication (not a locally generated disconnect).
+
+| Build | Network | Cold boots | Clean | Notes |
+|---|---|---|---|---|
+| pre-release | 5 GHz, WPA3-SAE, PMF required | 10 | 9 | 0% ping loss. One first-association failure, see below |
+| pre-release | 2.4 GHz, WPA3-SAE, PMF required | 10 | 10 | 0% ping loss |
+| pre-release | 5 GHz, WPA2/WPA3 transition, SAE station | 5 | 5 | Station joined with SAE and PMF |
+| pre-release | 5 GHz, WPA2/WPA3 transition, WPA2-PSK station | 5 | 5 | Station joined with WPA2 and no PMF. Deauthentication check: see below |
+| 0.4.1 release candidate | 5 GHz and 2.4 GHz, WPA3-SAE | 5 + 5 | 10 | At most 1% ping loss, drop counters 0 |
+| 0.4.1 release | 5 GHz, WPA3-SAE | 3 | 2 | One first-association failure, see below |
+| 0.4.1 release | 5 GHz, WPA2/WPA3 transition, WPA2-PSK station | 2 | 2 | |
+| firmware CCMP for management frames (not shipped) | 5 GHz and 2.4 GHz, WPA3-SAE | 5 + 5 | 9 | One run lost the link after joining, the adjacent-adapter pattern below |
+
+All three failures were first-association failures of the kind described below, before any keys exist:
+
+- the station never acknowledged the AP's SAE authentication replies; wpa_supplicant retried 10 s later and joined at once, but after the 20 s window;
+- the station missed the AP's association responses 12 times in a row, and joined cleanly after 51 s;
+- the same start as the first, followed by 16 beacon losses on the station while the AP was unaffected.
+
+Once a link was up and the pings ran, no run lost frames to PMF. At 5 GHz, 3 of 23 WPA3 cold boots failed this way, against none of 25 WPA2 boots in 0.4.0 testing. At 2.4 GHz it was the reverse: 20 of 20 WPA3 boots were clean, against 2 to 3 failures per 20 with WPA2. The samples are small, and the adapters were side by side throughout.
+
+In the transition network, the WPA2-only station did not act on the AP's deauthentication when hostapd stopped. It noticed the AP was gone only by beacon loss, about 10 s later. The cause is in mac80211, not the driver:
+
+- hostapd says goodbye with one broadcast deauthentication. In a network with PMF enabled, the AP signs it with BIP, so it carries an MMIE.
+- The station receives it: a second adapter in monitor mode saw it on the air, and the driver passed it to mac80211.
+- mac80211 drops a broadcast management frame with an MMIE when the station holds no key for it (`ieee80211_rx_h_decrypt`). A WPA2-only station never has one.
+- IEEE 802.11-2012 clause 11.5.16 says a station without PMF "shall ignore the protection on received group addressed robust management frames", that is, it should process the frame.
+- On a plain WPA2 network, where the deauthentication carries no MMIE, the station disconnects at once with reason 3.
+
+Every mac80211 driver shows this, not only this one.
+
+#### CQM
+
+`iw dev wlan0 cqm rssi` was checked by hand on a station. A threshold above the current signal gives a "went below threshold" event. A threshold below the current signal gives no event, because the firmware reports crossings only and starts each threshold from "above".
 
 ### Against Apple AirPort base stations
 
@@ -68,6 +105,6 @@ The GitHub Actions workflows in `.github/workflows/` run:
 - Kernels other than 6.12 at run time. The other kernels are build-only.
 - Hosts other than x86-64, including Raspberry Pi and other ARM boards.
 - USB 3 ports, suspend and resume, and runs longer than a few minutes.
-- WPA3 (SAE), WPA2-Enterprise, and phones or laptops as peers.
+- WPA2-Enterprise, and phones or laptops as peers. WPA3 was tested only between two of these adapters.
 
 Reports of any of these are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).

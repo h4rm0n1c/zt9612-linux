@@ -270,7 +270,19 @@ struct zt_v_bl {
 	u8 idx;
 };
 
+/*
+ * 0x0203 { u8 vif; u8 below; s8 rssi }: the signal crossed the CFG_RSSI
+ * threshold (fw 0x610d972e, hysteresis applied there). Vendor
+ * zt_ind_rx_rssi_status FUN_140017c90 -> cqm notify.
+ */
+struct zt_v_cqm {
+	u8 idx;
+	bool below;
+	s8 rssi;
+};
+
 static void zt_v_bcn_loss_iter(void *data, u8 *mac, struct ieee80211_vif *vif);
+static void zt_v_cqm_iter(void *data, u8 *mac, struct ieee80211_vif *vif);
 
 static void zt_v_ack_report(struct zt_dev *z, const u8 *p, int len);
 static void zt_tx_one_sync(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff *skb,
@@ -1328,6 +1340,12 @@ static void zt_rx_inject(struct zt_dev *z, const u8 *buf, int len)
 		}
 		switch (dt) {
 		case 0:
+			/*
+			 * Protected management frame the hardware left encrypted:
+			 * mac80211 decrypts it in software with the same key.
+			 */
+			if ((fc1 & 0x400c) == 0x4000)
+				break;
 			if (fc1 & 0x4000) {
 				z->rx_v_drop[2]++;
 				goto v_drop;
@@ -1511,6 +1529,15 @@ static void zt_rx_complete(struct urb *urb)
 				z->bcnloss_cnt++;
 				ieee80211_iterate_active_interfaces_atomic(z->hw,
 					IEEE80211_IFACE_ITER_NORMAL, zt_v_bcn_loss_iter, &bl);
+				goto resubmit;
+			}
+			if (mid == 0x0203 && len >= 19) {
+				struct zt_v_cqm c = {
+					.idx = rxb[16], .below = rxb[17], .rssi = (s8)rxb[18],
+				};
+
+				ieee80211_iterate_active_interfaces_atomic(z->hw,
+					IEEE80211_IFACE_ITER_NORMAL, zt_v_cqm_iter, &c);
 				goto resubmit;
 			}
 			if (mid == 0x020c) {
@@ -2382,6 +2409,17 @@ static void zt_v_bcn_loss_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
 		ieee80211_beacon_loss(vif);
 }
 
+static void zt_v_cqm_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+{
+	struct zt_v_cqm *c = data;
+
+	if (vif->type == NL80211_IFTYPE_STATION && zt_vif(vif)->vif_idx == c->idx)
+		ieee80211_cqm_rssi_notify(vif, c->below ?
+					  NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW :
+					  NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH,
+					  c->rssi, GFP_ATOMIC);
+}
+
 /* MM 0x106 "changed" bits as the firmware reads them (see zt_v_sta_rc_update) */
 #define ZT_RC_BW	BIT(0)
 #define ZT_RC_NSS	BIT(3)
@@ -2620,8 +2658,15 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 
 	dev_dbg(&z->intf->dev, "mac80211: add_interface type=%d addr=%pM\n",
 		vif->type, vif->addr);
+	/*
+	 * The firmware filters the BSS's beacons, so mac80211 cannot watch the
+	 * signal itself: thresholds go to the firmware (CFG_RSSI 0x004c) and come
+	 * back as 0x0203. Without SUPPORTS_CQM_RSSI mac80211 refuses CQM on a
+	 * BEACON_FILTER vif (cfg.c ieee80211_set_cqm_rssi_config).
+	 */
 	if (vif->type == NL80211_IFTYPE_STATION)
-		vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER;
+		vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER |
+				     IEEE80211_VIF_SUPPORTS_CQM_RSSI;
 	if (!READ_ONCE(z->alive))
 		return 0;
 	mutex_lock(&z->lock);
@@ -4200,6 +4245,17 @@ static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	}
 	key->hw_key_idx = cfm[1];
 	key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV;
+	/*
+	 * PMF (802.11w). The firmware has no BIP engine (KEY_ADD code 5 is refused,
+	 * 0x610d9eaa), so mac80211 signs group-addressed management frames in
+	 * software. Unicast robust management frames: the firmware's TX policy fill
+	 * (0x610ed16a) uses the pairwise key for any frame with the Protected bit,
+	 * which the vendor driver relies on. Here mac80211 encrypts them in software
+	 * (SW_MGMT_TX), the path WPA3 was tested on. The hardware path also worked
+	 * in testing, but management frames are too rare for it to matter.
+	 */
+	if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)
+		key->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
 	dev_dbg(&z->intf->dev, "key_add: %s idx %u cipher %u sta %d -> hw %u\n",
 		sta ? "pairwise" : "group", key->keyidx, cipher,
 		sta ? zt_sta(sta)->sta_idx : -1, cfm[1]);
@@ -4475,6 +4531,8 @@ static void zt_mac_register(struct zt_dev *z)
 	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
 	ieee80211_hw_set(hw, SUPPORTS_HT_CCK_RATES);
 	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
+	/* vendor rwnx_handle_dynparams 0x140004354; BIP stays in software */
+	ieee80211_hw_set(hw, MFP_CAPABLE);
 	zt_set_caps(&zt_band_2ghz, NL80211_BAND_2GHZ);
 	zt_set_caps(&zt_band_5ghz, NL80211_BAND_5GHZ);
 	dev_dbg(&z->intf->dev,
@@ -4751,7 +4809,7 @@ module_usb_driver(zt_driver);
 MODULE_AUTHOR("Spkicn <Spkicn@users.noreply.github.com>");
 MODULE_AUTHOR("h4rm0n1c <5162945+h4rm0n1c@users.noreply.github.com>");
 MODULE_DESCRIPTION("ZTOP ZT9612U (ACEV100) USB Wi-Fi 6 driver");
-MODULE_VERSION("0.4.0");
+MODULE_VERSION("0.4.1");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("zt9612_fw.bin");
 MODULE_FIRMWARE("zt9612_settings.bin");

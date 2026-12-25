@@ -2,21 +2,21 @@
 
 [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-blue.svg)](LICENSE)
 
-This is an out-of-tree mac80211 driver for the ZT9612U / ACEV100 USB adapter. The adapter first shows up as a CD-ROM (`350b:f179`). After the mode switch it is `350b:9612`, the Wi-Fi device this driver binds to. Version 0.4.0.
+This is an out-of-tree mac80211 driver for the ZT9612U / ACEV100 USB adapter. The adapter first shows up as a CD-ROM (`350b:f179`). After the mode switch it is `350b:9612`, the Wi-Fi device this driver binds to. Version 0.4.1.
 
 ## Features
 
 | Feature | Notes |
 |---|---|
-| Station (managed) | 2.4 GHz (14 channels) and 5 GHz (25 channels); WPA2-PSK through mac80211 |
-| Access point | Works with hostapd. The firmware transmits beacons from the template, and the host releases buffered broadcast/multicast each beacon interval. |
+| Station (managed) | 2.4 GHz (14 channels) and 5 GHz (25 channels); WPA2-PSK and WPA3-SAE with management frame protection (802.11w) |
+| Access point | Works with hostapd, including WPA3-SAE and WPA2/WPA3 transition mode. The firmware transmits beacons from the template, and the host releases buffered broadcast/multicast each beacon interval. |
 | Monitor | Radiotap frequency, signal and rate. Control frames (ACK/RTS/CTS/BA) are included. Frames injected on a monitor interface go out through the normal TX path. |
 | PHY | 802.11n/ac/ax, up to 80 MHz, 2x2 (HT40 SGI LDPC STBC, VHT80 MCS0-9, HE MCS0-11) |
-| Crypto | CCMP-128 and CCMP-256 run in hardware. GCMP-128/256 keys are offered to the firmware, which this MAC refuses, so mac80211 handles GCMP in software. WEP, TKIP and BIP are software. |
+| Crypto | CCMP-128 and CCMP-256 run in hardware. GCMP-128/256 keys are offered to the firmware, which this MAC refuses, so mac80211 handles GCMP in software. WEP, TKIP and BIP are software, and so is CCMP for protected management frames (the firmware has no BIP engine). |
 | TX | The firmware picks the rates (`HAS_RATE_CONTROL`). A-MPDU with BA sessions. Packed asynchronous TX, up to 8 frames per USB transfer. |
 | TX status | The firmware sends per-frame ACK reports (0x0211). The current TX rate per station is reported (`iw station dump`). |
 | Survey / ACS | `iw survey dump` and hostapd `channel=acs_survey` work from the firmware's channel reports (0x020c). |
-| Other | HE BSS colour, connection-loss indication, per-chain RX signal |
+| Other | HE BSS colour, connection-loss indication, CQM RSSI threshold events, per-chain RX signal |
 
 Throughput was measured with two adapters passed through to KVM guests (5 GHz, 80 MHz, WPA2):
 
@@ -26,7 +26,7 @@ Throughput was measured with two adapters passed through to KVM guests (5 GHz, 8
 
 The limit in that setup is the VM's emulated USB host controller, not the adapter. Bare-metal numbers are welcome.
 
-Not supported: Bluetooth (the chip has it, but this is a WLAN driver), 160 MHz, and mesh.
+Not supported: 160 MHz and mesh. There is no Bluetooth: the adapter's USB interface carries only Wi-Fi, and its firmware only coordinates with a Bluetooth radio elsewhere (coexistence).
 
 ## Hardware
 
