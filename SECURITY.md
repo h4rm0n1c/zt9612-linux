@@ -50,7 +50,7 @@ These are documented and are not vulnerabilities; use a normal issue:
 |---|---|
 | **Response payload overran the caller's buffer**: `zt_cmd()` and `zt_cmd_fifo_resp()` copied the CFM payload bounded only by the received frame length minus 16, not by the caller's 64-byte buffer, while the device can send about 8 KB, so a malicious device could write onto the kernel stack. | Fixed: both take the buffer size (`resp_max`) and bound the copy by the frame, the device's length field and the buffer. |
 | **Double free on the aggregate TX error path** (`zt_tx_agg_send()` freed entries that it later freed again when bulk OUT failed) | The old aggregate TX path was removed; TX now goes through the vendor TX engine (`zt_v_*`). |
-| **Work items re-queued during teardown** (`.wake_tx_queue`, `hw_scan`, `set_tim` and `sta_rc_update` could queue work after `zt_disconnect()` had cancelled it, running it after `kfree(z)`) | Fixed: `zt_disconnect()` cancels `scan_work`, `tim_work`, `rc_work`, `bcn_work`, `tx_work` and `ba_work` again after `ieee80211_unregister_hw()`, when nothing can queue them any more. |
+| **Work items re-queued during teardown** (`.wake_tx_queue`, the driver's former `hw_scan`, `set_tim` and `sta_rc_update` could queue work after `zt_disconnect()` had cancelled it, running it after `kfree(z)`) | Fixed: `zt_disconnect()` cancels `tim_work`, `rc_work`, `bcn_work`, `tick_work`, `tx_work` and `ba_work` again after `ieee80211_unregister_hw()`, when nothing can queue them any more. |
 
 ## Supply chain
 

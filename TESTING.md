@@ -1,6 +1,6 @@
 # Testing
 
-This page describes how 0.4.0, 0.4.1 and 0.4.2 were tested, and what was not tested. Every number here comes from a test log.
+This page describes how 0.4.0, 0.4.1, 0.4.2 and the unreleased changes were tested, and what was not tested. Every number here comes from a test log.
 
 ## Test setup
 
@@ -38,6 +38,27 @@ Frames injected as fast as possible to an address that does not exist, each adap
 | 0.4.2 | 35 s | No crash |
 
 After it, one run each of WPA2 on 2.4 GHz, WPA2 on 5 GHz and WPA3-SAE on 5 GHz between the two adapters: 60 of 60 pings each. The cold-boot series below were not repeated for 0.4.2.
+
+### Unreleased changes
+
+Two adapters, each in its own VM on kernel 6.12. These are single runs unless a count is given, not a cold-boot series.
+
+| Test | Result |
+|---|---|
+| Two WPA2 APs on one adapter (5 GHz, 80 MHz), one client joining each in turn | 20 of 20 pings on each join |
+| Each adapter AP and station at once, connected to each other | 40 of 40 pings on both links at the same time |
+| Second AP's beacon | About 1.2 ms after the first AP's |
+| Second AP with a hidden SSID | Client joined |
+| First AP stopped with a client on the second | 40 of 40 pings |
+| Scan while connected (WPA3, 5 GHz) | 80 of 80 pings, 48 networks found |
+| AP channel switch: 2.4 GHz channel 6 to 1, and 5 GHz 80 to 40 MHz | Client followed, no ping lost |
+| TX power set to 5, 12 and 20 dBm | Reported as set |
+| Client gone, 40 pings sent to it | 40 counted as `tx failed` (0 with `ack_rep=0`) |
+| TCP with ACK sampling on and off, alternating | No consistent difference: 30-46 Mbit/s with it, 44-45 without |
+| Injection at OFDM, HT20/40 and VHT20/80 rates, up to two streams, received by the other adapter | Every frame heard at the requested rate, also with the rate changing on every frame |
+| Injection flood to an absent address, 20 s | No crash or kernel warning |
+
+Client power saving was tried and removed: with the radio really asleep, the first connection after a firmware load was lost every time (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
 
 ### WPA3 (0.4.1)
 
@@ -107,7 +128,7 @@ Keep test adapters at least 1-2 m apart, or use a USB extension cable. See [TROU
 
 The GitHub Actions workflows in `.github/workflows/` run:
 
-- a build on Ubuntu 24.04, both the default and the `DEBUG=1` variants, with `W=1` and no warnings allowed;
+- a build on Ubuntu 24.04 (kernel 7.0 at the last run), both the default and the `DEBUG=1` variants, with `W=1` and no warnings allowed;
 - informational builds on kernels 6.12 to 6.16, plus one on Ubuntu 22.04 that is expected to fail (below the 6.12 minimum);
 - `checkpatch.pl`, `shellcheck` on every script, and documentation checks (versions agree, links resolve, USB IDs agree).
 
@@ -117,6 +138,7 @@ The GitHub Actions workflows in `.github/workflows/` run:
 - Kernels other than 6.12 at run time. The other kernels are build-only.
 - Hosts other than x86-64, including Raspberry Pi and other ARM boards.
 - USB 3 ports, suspend and resume, and runs longer than a few minutes.
+- Two APs with a client on each at the same time, and two APs plus a station together.
 - WPA2-Enterprise, and phones or laptops as peers. WPA3 was tested only between two of these adapters.
 
 Reports of any of these are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).

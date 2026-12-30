@@ -4,17 +4,20 @@
 
 This is an out-of-tree mac80211 driver for the ZT9612U / ACEV100 USB adapter. The adapter first shows up as a CD-ROM (`350b:f179`). After the mode switch it is `350b:9612`, the Wi-Fi device this driver binds to. Version 0.4.2.
 
+This page describes the current source, which has changes made after 0.4.2: see `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+
 ## Features
 
 | Feature | Notes |
 |---|---|
 | Station (managed) | 2.4 GHz (14 channels) and 5 GHz (25 channels); WPA2-PSK and WPA3-SAE with management frame protection (802.11w) |
-| Access point | Works with hostapd, including WPA3-SAE and WPA2/WPA3 transition mode. The firmware transmits beacons from the template, and the host releases buffered broadcast/multicast each beacon interval. |
-| Monitor | Radiotap frequency, signal and rate. Control frames (ACK/RTS/CTS/BA) are included. Frames injected on a monitor interface go out through the normal TX path. |
+| Access point | Works with hostapd, including WPA3-SAE and WPA2/WPA3 transition mode. The firmware transmits beacons from the template, and the host releases buffered broadcast/multicast each beacon interval. Channel switching (`hostapd_cli chan_switch`) works, and clients follow. |
+| Several interfaces | Up to two access points and one station on one adapter, all on the same channel. See [Several interfaces](#several-interfaces). |
+| Monitor | Radiotap frequency, signal and rate. Control frames (ACK/RTS/CTS/BA) are included. Unicast frames can be injected at a chosen OFDM, HT or VHT rate, and report whether they were acknowledged. An active monitor also acknowledges frames sent to its own MAC. |
 | PHY | 802.11n/ac/ax, up to 80 MHz, 2x2 (HT40 SGI LDPC STBC, VHT80 MCS0-9, HE MCS0-11) |
 | Crypto | CCMP-128 and CCMP-256 run in hardware. GCMP-128/256 keys are offered to the firmware, which this MAC refuses, so mac80211 handles GCMP in software. WEP, TKIP and BIP are software, and so is CCMP for protected management frames (the firmware has no BIP engine). |
 | TX | The firmware picks the rates (`HAS_RATE_CONTROL`). A-MPDU with BA sessions. Packed asynchronous TX, up to 8 frames per USB transfer. |
-| TX status | The firmware sends per-frame ACK reports (0x0211). The current TX rate per station is reported (`iw station dump`). |
+| TX status | The firmware sends ACK reports (0x0211) for frames outside an A-MPDU. During aggregation the driver samples one frame per 100 ms, so `tx failed` is an estimate there. The current TX rate per station is reported (`iw station dump`). |
 | Survey / ACS | `iw survey dump` and hostapd `channel=acs_survey` work from the firmware's channel reports (0x020c). |
 | Other | HE BSS colour, connection-loss indication, CQM RSSI threshold events, per-chain RX signal |
 
@@ -26,7 +29,7 @@ Throughput was measured with two adapters passed through to KVM guests (5 GHz, 8
 
 The limit in that setup is the VM's emulated USB host controller, not the adapter. Bare-metal numbers are welcome.
 
-Not supported: 160 MHz and mesh. There is no Bluetooth: the adapter's USB interface carries only Wi-Fi, and its firmware only coordinates with a Bluetooth radio elsewhere (coexistence).
+Not supported: 160 MHz, mesh and client power saving (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)). There is no Bluetooth: the adapter's USB interface carries only Wi-Fi, and its firmware only coordinates with a Bluetooth radio elsewhere (coexistence).
 
 ## Hardware
 
@@ -67,14 +70,29 @@ sudo ./install-driver.sh --enable-autoload   # build, sign if needed, install
 sudo dmesg | grep zt9612              # MAC, "firmware loaded", "mac80211 registered"
 ```
 
+## Several interfaces
+
+To add a second interface, find the phy with `iw dev` and create it. The kernel gives it its own MAC address:
+
+```bash
+sudo iw phy phy0 interface add wlan1 type managed
+```
+
+Then run hostapd or wpa_supplicant on each interface as usual. The limits come from the hardware and firmware:
+
+- At most two access points and one station.
+- All of them share one channel. An access point next to a station must use the channel the station is connected on.
+- Both access points must use the same beacon interval.
+- If you set a MAC address yourself, it may differ from the adapter's only in bits 1 and 2 of the first byte (mask `06:00:00:00:00:00`).
+
 ## Module parameters
 
 There are six parameters. Their defaults give the normal behaviour. See [PARAMETERS.md](PARAMETERS.md).
 
 | Parameter | Default | Purpose |
 |---|---|---|
-| `fw_bcn` | 1 | 1: the firmware transmits AP beacons from the template. 0: the host sends them from a timer. |
-| `ack_rep` | 1 | Request firmware ACK reports for non-aggregated management and null frames |
+| `fw_bcn` | 1 | 1: the firmware transmits AP beacons from the template (the host sends a second AP's). 0: the host sends them from a timer; use one AP only. |
+| `ack_rep` | 1 | Request firmware ACK reports for frames sent outside an A-MPDU |
 | `survey` | 1 | Channel survey from the firmware reports (`iw survey dump`, ACS) |
 | `hw_gcmp` | 1 | Offer GCMP-128/256 and CCMP-256 keys to the firmware before falling back to software |
 | `rx_urbs` | 384 | Bulk-IN reads kept in flight (8 to 384, about 16 KB each) |
@@ -83,7 +101,7 @@ There are six parameters. Their defaults give the normal behaviour. See [PARAMET
 ## Compatibility
 
 - Needs kernel 6.12 or newer, for `linux/unaligned.h` (see `BUILD_EXCLUSIVE_KERNEL` in [dkms.conf](dkms.conf)).
-- A compatibility wrapper handles the `radio_idx` argument that 6.17 added to `config`.
+- Compiled on 6.12, 6.14, 6.16 and 7.0. It has only been run on 6.12.
 - Builds warning-free with `W=1`. `checkpatch.pl` reports no errors.
 
 ## Debug build

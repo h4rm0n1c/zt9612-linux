@@ -60,7 +60,7 @@ Everything is in `driver/zt9612.c`, top to bottom:
    own, not the upstream rwnx numbering.
 3. **mac80211**: STA, AP and monitor interfaces; software scan; firmware rate
    control (`HAS_RATE_CONTROL`); hardware CCMP/CCMP-256; firmware-generated
-   beacons; ACK reports (0x0211); per-station TX rate (0x0601); connection
+   beacons (a second AP's are host-sent, see `zt_v_tick_work()`); ACK reports (0x0211); per-station TX rate (0x0601); connection
    loss (0x0201); channel survey (0x020c).
 
 Data flow: `.tx`/`.wake_tx_queue` only queue; `zt_tx_work()` (process
@@ -88,14 +88,16 @@ follow the same pattern; never wait unbounded in `usb_kill_urb()`.
 4. `RRM_CFG_RATE_INFO` 0x0500: only the one-station form (type 0) is allowed,
    and only for injection. AP mode still beaconed after it on both bands. An
    earlier debug session left an AP not beaconing; which form did it is unknown.
-5. Recovery: a fatal assert or a stopped heartbeat makes the watchdog reset the
+5. At most two AP VIFs: a third is a fatal assert. Do not advertise power save:
+   after `SET_PS_MODE` 0x0030 the firmware does not wake for beacons.
+6. Recovery: a fatal assert or a stopped heartbeat makes the watchdog reset the
    chip back to disc mode, ready for a fresh firmware download. An adapter
    switched to Wi-Fi mode without firmware stays there; loading the driver
    recovers it.
-6. Test on a disposable machine or a VM with USB passthrough. Repeated
+7. Test on a disposable machine or a VM with USB passthrough. Repeated
    `rmmod`/`insmod` of a broken build has hung whole hosts. Save `dmesg`
    after each experiment.
-7. TX experiments need a functional check (the peer receives the frames),
+8. TX experiments need a functional check (the peer receives the frames),
    not just fast URB completion. Bind test traffic to the Wi-Fi interface
    when the test host has other links on the same subnet.
 
