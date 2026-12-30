@@ -83,8 +83,10 @@ In every calibration of a bad start, 1 to 8 of the 40 LO leakage values were sti
 | 2 (adapter B) | normal | 2 | 16 and 17 |
 | 2 (adapter B) | six readings, fixed time between resets | 2 | 15 and 21 |
 | 2 (adapter B) | six readings, varying time | 8 | 0 to 2 |
+| 4 (adapter B) | normal | 4 | 9 to 33 |
+| 4 (adapter B) | the same, and for the transmit gain step the detector it uses | 18 | 0 to 3 |
 
-The repeated calibration takes about 17 s, only in a bad start. About 1 start in 10 was bad. In good starts it gave the same results as the normal one. **Known gap:** in 3 of those 8 calibrations one 5 GHz transmit gain setting still ended on its lowest step. The varying wait has not met a bad start on adapter A, and the finished driver has only been run through this path by forcing it, not in a bad start.
+The repeated calibration takes about 17 s, only in a bad start. About 1 start in 10 was bad. In good starts it gave the same results as the normal one. In 3 of the 8 calibrations in the third row one 5 GHz transmit gain setting ended on its lowest step; in the 18 of the last row none did. The driver uses the version of the last row. The one before it went through 3 real bad starts as a finished driver. The varying wait has not met a bad start on adapter A.
 
 Beacons heard from an access point did not differ clearly between failed and good calibrations. After a forced careful calibration, links on 2.4 and 5 GHz passed 40 of 40 pings in each direction.
 

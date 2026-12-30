@@ -34,10 +34,15 @@
 # riscv64-unknown-elf-objcopy -O binary -j .rc fix.elf rc.bin
 	.option norelax
 	.globl _start
-_start:	lui	a5, 0x20005		# 0x20004944..50: two I, Q pairs (28 bits)
-	addi	a5, a5, -1724
-	li	a0, 0			# a0: largest |value|
+_start:	lui	a4, 0x20005		# 0x20004944..50: I, Q of two tone detectors
+	addi	a5, a4, -1724		# (28 bits)
 	li	a1, 4
+	lw	a2, 28(sp)		# what 0x610debac was asked to measure
+	li	a0, 6
+	bne	a2, a0, 0f
+	addi	a5, a5, -8		# 0x2000493c/40: the DC estimate
+	li	a1, 2
+0:	li	a0, 0			# a0: largest |value|
 1:	lw	a2, 0(a5)
 	slli	a2, a2, 4
 	srai	a3, a2, 31
@@ -47,10 +52,10 @@ _start:	lui	a5, 0x20005		# 0x20004944..50: two I, Q pairs (28 bits)
 2:	addi	a5, a5, 4
 	addi	a1, a1, -1
 	bnez	a1, 1b
-	lw	a1, -16(a5)
-	lw	a2, -12(a5)
-	lw	a3, -8(a5)
-	lw	a4, -4(a5)
+	lw	a1, -1724(a4)
+	lw	a2, -1720(a4)
+	lw	a3, -1716(a4)
+	lw	a4, -1712(a4)
 	or	a1, a1, a2
 	or	a3, a3, a4
 	slli	a1, a1, 4
