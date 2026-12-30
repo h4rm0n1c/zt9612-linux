@@ -119,12 +119,18 @@ jobs:
           set -euo pipefail
           MINOR="${{ matrix.minor }}"
           INDEX="https://kernel.ubuntu.com/~kernel-ppa/mainline/"
-          DIR=$(curl -fsSL "$INDEX" | grep -o "v${MINOR}\.[0-9]*/" | sort -V | tail -1)
-          test -n "$DIR"
-          LIST=$(curl -fsSL "${INDEX}${DIR}")
-          # mainline PPA links look like href="amd64/linux-headers-....deb"; keep the amd64/ prefix
-          ALL=$(echo "$LIST" | grep -o 'href="[^"]*_all\.deb"' | head -1 | sed 's/^href="//; s/"$//')
-          AMD=$(echo "$LIST" | grep -o 'href="[^"]*_amd64\.deb"' | head -1 | sed 's/^href="//; s/"$//')
+          DIRS=$(curl -fsSL "$INDEX" | grep -o "v${MINOR}\.[0-9]*/" | sort -uV | tail -5 | tac)
+          test -n "$DIRS"
+          ALL=""; AMD=""
+          # the newest release can be listed before its packages are built
+          for DIR in $DIRS; do
+            LIST=$(curl -fsSL "${INDEX}${DIR}")
+            # mainline PPA links look like href="amd64/linux-headers-....deb"; keep the amd64/ prefix
+            ALL=$(echo "$LIST" | grep -o 'href="[^"]*_all\.deb"' | head -1 | sed 's/^href="//; s/"$//' || true)
+            AMD=$(echo "$LIST" | grep -o 'href="[^"]*headers[^"]*_amd64\.deb"' | head -1 | sed 's/^href="//; s/"$//' || true)
+            if [ -n "$ALL" ] && [ -n "$AMD" ]; then break; fi
+            echo "::notice::no packages in ${DIR}, trying the release before it"
+          done
           test -n "$ALL" && test -n "$AMD"
           KVER=$(basename "$AMD" | sed 's/^linux-headers-//; s/_.*$//')
           echo "KVER=$KVER" >> "$GITHUB_ENV"

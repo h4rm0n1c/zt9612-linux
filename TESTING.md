@@ -76,7 +76,17 @@ The six failures are all the RC search. In a bad start a reading can also be tho
 | Good | 162 | 0 | 0 |
 | Bad (3 starts, both adapters) | 18 | 0 | 18 |
 
-**Not solved:** in every calibration of a bad start, 1 to 8 of the 40 LO leakage values were still wrong (more than 4 steps from that adapter's median). The driver does not notice them, and repeating the calibration does not help, because a start stays good or bad. About 1 start in 10 was bad. Other calibration results may be affected in the same way; that was not checked. Beacons heard from an access point did not differ clearly between failed and good calibrations. After the last starts, links on 2.4 and 5 GHz passed 40 of 40 pings in each direction.
+In every calibration of a bad start, 1 to 8 of the 40 LO leakage values were still wrong, and results of other steps too. Repeating the calibration does not help, because a start stays good or bad. In such a start the driver now calibrates again with at least six resets for each reading, after waits of varying length, and accepts a reading close to the strongest. All results, compared with the range seen in good starts of the same adapter:
+
+| Bad starts | Calibration | Calibrations | Values out of range, each |
+|---|---|---|---|
+| 2 (adapter B) | normal | 2 | 16 and 17 |
+| 2 (adapter B) | six readings, fixed time between resets | 2 | 15 and 21 |
+| 2 (adapter B) | six readings, varying time | 8 | 0 to 2 |
+
+The repeated calibration takes about 17 s, only in a bad start. About 1 start in 10 was bad. In good starts it gave the same results as the normal one. **Known gap:** in 3 of those 8 calibrations one 5 GHz transmit gain setting still ended on its lowest step. The varying wait has not met a bad start on adapter A, and the finished driver has only been run through this path by forcing it, not in a bad start.
+
+Beacons heard from an access point did not differ clearly between failed and good calibrations. After a forced careful calibration, links on 2.4 and 5 GHz passed 40 of 40 pings in each direction.
 
 Client power saving was tried and removed: with the radio really asleep, the first connection after a firmware load was lost every time (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
 

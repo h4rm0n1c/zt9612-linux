@@ -8,7 +8,7 @@
 # tone. Now and then the receive path stays dead until the next reset: the
 # detector finishes as usual, with I = Q = 0. The firmware takes that for the
 # lowest power, so the search ends on a wrong value. Reset again and repeat the
-# reading: at most 16 times in a row, and 8192 times in all, so that a dead
+# reading: at most 16 times in a row, and 65536 times in all, so that a dead
 # receiver cannot hold up MM_START.
 #
 # After such a reset a reading can also be thousands of times too weak instead
@@ -16,42 +16,90 @@
 # ratio is out of order, so there rc_median replaces the function that measures
 # one ratio (0x610e1d4e, with its own resets): the median of nine.
 #
-# 0x610f7ff0: repeats so far. 0x610f7ff4: repeats in a row.
+# Bad resets come in some starts only, and then in all of their calibrations.
+# In such a start the driver sets 0x610f7ff8 and calibrates again. Every reading
+# is then taken after at least six resets, and accepted when it has at least
+# half the amplitude of the strongest one (at most 16 tries): a bad reset only
+# makes a reading weaker. With a fixed time between the resets one bad reset is
+# often followed by others, so the time varies; the value in 0x610f7ff8 is the
+# mask for the length of that wait (63).
+#
+# 0x610f7fec: extra resets so far. 0x610f7ff0: repeats after a zero reading so far. 0x610f7ff4: tries for this
+# reading. 0x610f7ff8: strongest-reading mode. 0x610f7ffc: strongest so far.
 #
 # riscv64-unknown-elf-as -march=rv32imc -mabi=ilp32 -o fix.o detector-fix.S
-# riscv64-unknown-elf-ld -m elf32lriscv -Ttext=0x610f7f40 -o fix.elf fix.o
-# riscv64-unknown-elf-objcopy -O binary fix.elf fix.bin
+# riscv64-unknown-elf-ld -m elf32lriscv -Ttext=0x610f7f40 \
+#	--section-start=.rc=0x610f7e90 -o fix.elf fix.o
+# riscv64-unknown-elf-objcopy -O binary -j .text fix.elf fix.bin
+# riscv64-unknown-elf-objcopy -O binary -j .rc fix.elf rc.bin
 	.option norelax
 	.globl _start
-_start:	lui	a5, 0x20005
-	lw	a0, -1724(a5)		# 0x20004944/48: I, Q (28 bits)
-	lw	a1, -1720(a5)
-	lw	a2, -1716(a5)		# 0x2000494c/50: the other pair
-	lw	a3, -1712(a5)
-	or	a0, a0, a1
-	or	a2, a2, a3
-	slli	a0, a0, 4
+_start:	lui	a5, 0x20005		# 0x20004944..50: two I, Q pairs (28 bits)
+	addi	a5, a5, -1724
+	li	a0, 0			# a0: largest |value|
+	li	a1, 4
+1:	lw	a2, 0(a5)
 	slli	a2, a2, 4
+	srai	a3, a2, 31
+	xor	a2, a2, a3
+	bgeu	a0, a2, 2f
+	mv	a0, a2
+2:	addi	a5, a5, 4
+	addi	a1, a1, -1
+	bnez	a1, 1b
+	lw	a1, -16(a5)
+	lw	a2, -12(a5)
+	lw	a3, -8(a5)
+	lw	a4, -4(a5)
+	or	a1, a1, a2
+	or	a3, a3, a4
+	slli	a1, a1, 4
+	slli	a3, a3, 4
 	lui	a5, %hi(0x610f7ff0)
-	beqz	a0, 1f
-	bnez	a2, 2f
-1:	lw	a4, %lo(0x610f7ff4)(a5)
-	li	a3, 16
-	bgeu	a4, a3, 2f
-	lw	a2, %lo(0x610f7ff0)(a5)
-	li	a3, 8192
-	bgeu	a2, a3, 2f
-	addi	a4, a4, 1
+	addi	a5, a5, %lo(0x610f7ff0)
+	lw	a4, 4(a5)		# tries
+	li	a2, 16
+	bgeu	a4, a2, 6f
+	beqz	a1, 3f
+	bnez	a3, 4f
+3:	lw	a2, 0(a5)		# a pair is zero
+	srli	a3, a2, 16
+	bnez	a3, 6f			# 65536 in all
 	addi	a2, a2, 1
-	sw	a4, %lo(0x610f7ff4)(a5)
-	sw	a2, %lo(0x610f7ff0)(a5)
-	li	a0, 0
-	jal	0x610deaf2		# stop the detector
-	jal	0x610de884		# reset the baseband
-	j	0x610deb16		# start the detector again
-2:	sw	zero, %lo(0x610f7ff4)(a5)
+	sw	a2, 0(a5)
+	j	5f
+4:	lw	a2, 8(a5)
+	beqz	a2, 6f
+	lw	a2, 12(a5)
+	bgeu	a2, a0, 7f
+	sw	a0, 12(a5)
+	mv	a2, a0
+7:	li	a3, 5
+	bltu	a4, a3, 5f
+	srli	a2, a2, 1
+	bgeu	a0, a2, 6f
+5:	lw	a2, -4(a5)
+	addi	a2, a2, 1
+	sw	a2, -4(a5)
+	addi	a4, a4, 1
+	sw	a4, 4(a5)
+	lw	a1, 8(a5)
+	j	again
+6:	sw	zero, 4(a5)
+	sw	zero, 12(a5)
 	li	a0, 0			# what the hooked instructions did
 	j	0x610deb64
+
+	.section .rc, "ax"
+again:	li	a0, 0			# a1: mode, a2: count of extra resets
+	jal	0x610deaf2		# stop the detector (keeps a1, a2)
+	li	a3, 29			# wait 0..mode loops, another time each time
+	mul	a2, a2, a3
+	and	a2, a2, a1
+1:	addi	a2, a2, -1
+	bgez	a2, 1b
+	jal	0x610de884		# reset the baseband
+	j	0x610deb16		# start the detector again
 
 	.globl rc_median
 rc_median:				# (a0 band = 0, a1 code) -> a0 ratio
