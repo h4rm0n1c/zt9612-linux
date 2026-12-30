@@ -9,6 +9,13 @@
 
 > 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
 
+## [0.4.2] - 2026-12-30
+
+### Fixed
+
+- Kernel crash (NULL pointer in `skb_dequeue`, then a CPU lockup), present in 0.4.0 and 0.4.1. A management or null frame waiting for its ACK report was freed 2 s after mac80211 handed it over, even if it was still queued or on USB. It is now freed only after its USB transfer is done. Injecting many frames to an absent address triggers it within seconds. AP and station mode use the same code, so a TX stall of more than 2 s could trigger it there too; that was not seen. Workaround for 0.4.0 and 0.4.1: load the module with `ack_rep=0`.
+- 5 GHz could stay "no IR" (no transmission) in every country with two adapters, or after replugging one. The channel tables were shared between adapters, and cfg80211 keeps the flags it finds at registration. Each adapter now has its own.
+
 ## [0.4.1] - 2026-12-25
 
 ### WPA3 and management frame protection

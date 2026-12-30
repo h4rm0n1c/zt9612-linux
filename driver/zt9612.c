@@ -122,10 +122,21 @@ struct zt_rc_req { u8 vif, changed, bw, nss; };
 
 struct zt_txmeta;
 
+/*
+ * A frame with a host id has two users: the TX path until its USB transfer is
+ * done, and the ACK report. Only the later of the two may free it.
+ */
+#define ZT_HID_TX	0	/* queued or on USB: the TX path holds the frame */
+#define ZT_HID_WAIT	1	/* sent, waiting for the report */
+#define ZT_HID_ACKED	2	/* reported before the USB completion ran */
+#define ZT_HID_FAILED	3
+#define ZT_HID_TMO	(6 * HZ)	/* the firmware tries for up to 5 s (BK lifetime) */
+
 struct zt_dev {
 	struct usb_device	*udev;
 	struct usb_interface	*intf;
 	struct ieee80211_hw	*hw;
+	struct ieee80211_supported_band	bands[2];	/* 2.4, 5 GHz: see zt_band_init */
 	struct mutex		lock;		/* serialises all host->firmware messages */
 	bool			alive;		/* cleared on disconnect: no more USB I/O */
 	bool			mac_started;	/* between drv_start and drv_stop: RX may go up */
@@ -201,7 +212,8 @@ struct zt_dev {
 	/* host ids 1..31 for frames that need a firmware confirm (FUN_140009658) */
 	spinlock_t		hid_lock;
 	struct sk_buff		*hid_skb[32];
-	unsigned long		hid_when[32];
+	unsigned long		hid_when[32];	/* USB completion time */
+	u8			hid_st[32];	/* ZT_HID_* */
 	u8			hid_next;
 
 	/* BA sessions started from TX status (none_tx_status), out of irq */
@@ -2120,7 +2132,7 @@ static struct ieee80211_rate zt_rates_2ghz[] = {
 	{ .bitrate = 540, .hw_value = 11 },
 };
 
-static struct ieee80211_supported_band zt_band_2ghz = {
+static const struct ieee80211_supported_band zt_band_2ghz = {
 	.band = NL80211_BAND_2GHZ,
 	.channels = zt_ch_2ghz,
 	.n_channels = ARRAY_SIZE(zt_ch_2ghz),
@@ -2173,7 +2185,7 @@ static struct ieee80211_rate zt_rates_5ghz[] = {
 	{ .bitrate = 540, .hw_value = 11 },
 };
 
-static struct ieee80211_supported_band zt_band_5ghz = {
+static const struct ieee80211_supported_band zt_band_5ghz = {
 	.band = NL80211_BAND_5GHZ,
 	.channels = zt_ch_5ghz,
 	.n_channels = ARRAY_SIZE(zt_ch_5ghz),
@@ -2305,6 +2317,26 @@ static void zt_set_caps(struct ieee80211_supported_band *sb, int band)
 	_ieee80211_set_sband_iftype_data(sb, zt_iftd[band], 2);
 }
 
+/*
+ * Each wiphy needs its own channels: cfg80211 keeps the regulatory state in
+ * them, and takes the flags it finds at registration as permanent. With a
+ * shared table a second (or replugged) adapter kept the world domain's NO_IR
+ * on 5 GHz whatever country was set later.
+ */
+static int zt_band_init(struct zt_dev *z, const struct ieee80211_supported_band *tmpl)
+{
+	struct ieee80211_supported_band *sb = &z->bands[tmpl->band];
+
+	*sb = *tmpl;
+	sb->channels = devm_kmemdup(&z->intf->dev, tmpl->channels,
+				    tmpl->n_channels * sizeof(*tmpl->channels), GFP_KERNEL);
+	if (!sb->channels)
+		return -ENOMEM;
+	zt_set_caps(sb, tmpl->band);
+	z->hw->wiphy->bands[tmpl->band] = sb;
+	return 0;
+}
+
 static struct zt_dev *zt_from_hw(struct ieee80211_hw *hw)
 {
 	return *(struct zt_dev **)hw->priv;
@@ -2344,7 +2376,7 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 		 */
 		cancel_work_sync(&z->tx_work);
 		while ((q = skb_dequeue(&z->txq)))
-			ieee80211_free_txskb(hw, q);
+			zt_v_free(z, hw, q);
 		spin_lock_irqsave(&z->txq_lock, fl);
 		z->txq_acs = 0;
 		spin_unlock_irqrestore(&z->txq_lock, fl);
@@ -2352,8 +2384,13 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 			struct sk_buff *skb;
 
 			spin_lock_irqsave(&z->hid_lock, fl);
-			skb = z->hid_skb[k];
-			z->hid_skb[k] = NULL;
+			skb = NULL;
+			if (z->hid_st[k] == ZT_HID_WAIT) {
+				skb = z->hid_skb[k];
+				z->hid_skb[k] = NULL;
+			} else if (z->hid_skb[k]) {	/* still on USB */
+				z->hid_st[k] = ZT_HID_FAILED;
+			}
 			spin_unlock_irqrestore(&z->hid_lock, fl);
 			if (skb)
 				ieee80211_free_txskb(hw, skb);
@@ -2774,13 +2811,14 @@ static u8 zt_v_hid_get(struct zt_dev *z, struct sk_buff *skb)
 	for (i = 0; i < 31; i++) {
 		u8 k = 1 + (z->hid_next + i) % 31;
 
-		if (z->hid_skb[k] && time_after(jiffies, z->hid_when[k] + 2 * HZ)) {
+		if (z->hid_skb[k] && z->hid_st[k] == ZT_HID_WAIT &&
+		    time_after(jiffies, z->hid_when[k] + ZT_HID_TMO)) {
 			stale = z->hid_skb[k];	/* report never came: not acked */
 			z->hid_skb[k] = NULL;
 		}
 		if (!z->hid_skb[k]) {
 			z->hid_skb[k] = skb;
-			z->hid_when[k] = jiffies;
+			z->hid_st[k] = ZT_HID_TX;
 			z->hid_next = k;
 			id = k;
 			break;
@@ -2916,8 +2954,12 @@ static void zt_v_ack_report(struct zt_dev *z, const u8 *p, int len)
 		if (!id || id > 31)
 			continue;
 		spin_lock_irqsave(&z->hid_lock, fl);
-		skb = z->hid_skb[id];
-		z->hid_skb[id] = NULL;
+		if (z->hid_st[id] == ZT_HID_WAIT) {
+			skb = z->hid_skb[id];
+			z->hid_skb[id] = NULL;
+		} else if (z->hid_skb[id]) {	/* zt_tx_report_status() finishes it */
+			z->hid_st[id] = ack ? ZT_HID_ACKED : ZT_HID_FAILED;
+		}
 		spin_unlock_irqrestore(&z->hid_lock, fl);
 		if (skb)
 			zt_v_status(z->hw, skb, ack != 0,
@@ -2975,8 +3017,23 @@ static void zt_tx_report_status(struct zt_dev *z, struct ieee80211_hw *hw,
 	if (ZT_TXM_OK(skb)) {
 		struct zt_txmeta *m = ZT_TXM(skb);
 
-		if (m->hid)
-			return;		/* MM_ACK_REPORT_IND reports it */
+		if (m->hid) {		/* MM_ACK_REPORT_IND reports it */
+			unsigned long fl;
+			u8 id = m->hid, st;
+
+			spin_lock_irqsave(&z->hid_lock, fl);
+			st = z->hid_st[id];
+			if (st == ZT_HID_TX) {
+				z->hid_st[id] = ZT_HID_WAIT;
+				z->hid_when[id] = jiffies;
+			} else {
+				z->hid_skb[id] = NULL;
+			}
+			spin_unlock_irqrestore(&z->hid_lock, fl);
+			if (st != ZT_HID_TX)
+				zt_v_status(hw, skb, st == ZT_HID_ACKED, m->fl & ZT_TXF_AMPDU);
+			return;
+		}
 		/* FUN_14000a070 at USB completion: acked unless NO_ACK */
 		zt_v_status(hw, skb, !(m->fl & ZT_TXF_NOACK), m->fl & ZT_TXF_AMPDU);
 		return;
@@ -4522,8 +4579,6 @@ static void zt_mac_register(struct zt_dev *z)
 	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MONITOR);
 	hw->wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
-	hw->wiphy->bands[NL80211_BAND_2GHZ] = &zt_band_2ghz;
-	hw->wiphy->bands[NL80211_BAND_5GHZ] = &zt_band_5ghz;
 	/* vendor FUN_140003f60 hw flags that do not change the TX skb shape;
 	 * TX_AMSDU / TX_FRAG_LIST come with the TX path (2048 B linear buffer)
 	 */
@@ -4533,8 +4588,12 @@ static void zt_mac_register(struct zt_dev *z)
 	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
 	/* vendor rwnx_handle_dynparams 0x140004354; BIP stays in software */
 	ieee80211_hw_set(hw, MFP_CAPABLE);
-	zt_set_caps(&zt_band_2ghz, NL80211_BAND_2GHZ);
-	zt_set_caps(&zt_band_5ghz, NL80211_BAND_5GHZ);
+	if (zt_band_init(z, &zt_band_2ghz) || zt_band_init(z, &zt_band_5ghz)) {
+		dev_err(&z->intf->dev, "mac80211: no memory for the bands\n");
+		ieee80211_free_hw(hw);
+		z->hw = NULL;
+		return;
+	}
 	dev_dbg(&z->intf->dev,
 		"vendor caps: HT40 SGI LDPC STBC GF, VHT80 MCS0-9, HE MCS0-11, %ux%u\n",
 		ZT_TX_NSS, ZT_RX_NSS);
@@ -4809,7 +4868,7 @@ module_usb_driver(zt_driver);
 MODULE_AUTHOR("Spkicn <Spkicn@users.noreply.github.com>");
 MODULE_AUTHOR("h4rm0n1c <5162945+h4rm0n1c@users.noreply.github.com>");
 MODULE_DESCRIPTION("ZTOP ZT9612U (ACEV100) USB Wi-Fi 6 driver");
-MODULE_VERSION("0.4.1");
+MODULE_VERSION("0.4.2");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("zt9612_fw.bin");
 MODULE_FIRMWARE("zt9612_settings.bin");

@@ -1,6 +1,6 @@
 # Testing
 
-This page describes how 0.4.0 and 0.4.1 were tested, and what was not tested. Every number here comes from a test log.
+This page describes how 0.4.0, 0.4.1 and 0.4.2 were tested, and what was not tested. Every number here comes from a test log.
 
 ## Test setup
 
@@ -26,6 +26,18 @@ One adapter runs hostapd as the AP, the other wpa_supplicant as the station.
 | 384 RX reads (pre-release) | 5 GHz, WPA2-CCMP | 15 | 15 | 0% ping loss on every run |
 | pre-release, side by side | 2.4 GHz, WPA2-CCMP | 20 / 20 / 20 | 18 / 17 / 18 | Failures traced to receiver overload, see below |
 | pre-release | 5 GHz, HE (802.11ax) 80 MHz, CCMP-256 | spot checks | pass | HE-MCS7, 2 spatial streams. hostapd automatic channel selection (ACS) also passes |
+
+### Crash fix (0.4.2)
+
+Frames injected as fast as possible to an address that does not exist, each adapter in its own VM:
+
+| Build | Time | Result |
+|---|---|---|
+| 0.4.1 | 15 s | Kernel crash at `skb_dequeue+0x50` |
+| 0.4.1 with `ack_rep=0` | 35 s | No crash |
+| 0.4.2 | 35 s | No crash |
+
+After it, one run each of WPA2 on 2.4 GHz, WPA2 on 5 GHz and WPA3-SAE on 5 GHz between the two adapters: 60 of 60 pings each. The cold-boot series below were not repeated for 0.4.2.
 
 ### WPA3 (0.4.1)
 
