@@ -22,6 +22,7 @@
 #include <linux/slab.h>
 #include <linux/usb.h>
 #include <linux/firmware.h>
+#include <linux/hex.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
@@ -2788,6 +2789,67 @@ static int zt_inj_add(struct zt_dev *z, const u8 *mac, bool vht)	/* z->lock held
 	return 0;
 }
 
+/* z->lock held; n <= 16 */
+static int zt_v_mem_read(struct zt_dev *z, u32 addr, void *d, u8 n)
+{
+	u8 b[8], r[5 + 16];		/* CFM { u8 0; le32 len; data } */
+	u16 rl = 0;
+	int ret;
+
+	put_unaligned_le32(addr, b);
+	put_unaligned_le32(n, b + 4);
+	ret = zt_v_msg(z, 0x0448, b, sizeof(b), true, r, 5 + n, &rl);
+	if (ret || rl < 5 + n)
+		return ret ? ret : -EIO;
+	memcpy(d, r + 5, n);
+	return 0;
+}
+
+static int zt_v_mem_write(struct zt_dev *z, u32 addr, const void *d, u8 n)
+{
+	u8 b[8 + 16];
+
+	put_unaligned_le32(addr, b);
+	put_unaligned_le32(n, b + 4);
+	memcpy(b + 8, d, n);
+	return zt_v_msg(z, 0x044a, b, 8 + n, true, NULL, 0, NULL);
+}
+
+/*
+ * The firmware only notes a fixed rate (rc+134) and puts it to use when the next
+ * frame is confirmed (0x610e8844): the rate goes into a table entry, all four
+ * steps of the retry chain point to it, and the station's TX policy is marked
+ * stale. Do the same now, so that the first frame has the rate already.
+ */
+#define ZT_FW_STA(n)		(0x610fa8b8 + 156 * (n))
+
+static void zt_inj_apply(struct zt_dev *z)	/* z->lock held */
+{
+	u8 v[8], stale;
+	u16 n;
+	u32 rc;
+	int i;
+
+	if (zt_v_mem_read(z, ZT_FW_STA(z->inj_sta) + 56, v, 4))
+		return;
+	rc = get_unaligned_le32(v);
+	if (rc < 0x61000000 || rc >= 0x61200000 || zt_v_mem_read(z, rc + 128, v, 8))
+		return;
+	n = get_unaligned_le16(v);		/* table entries, 10 bytes each from +4 */
+	if (!n || n > 6 || get_unaligned_le16(v + 6) == 0xffff)
+		return;				/* the rate was refused */
+	n--;
+	if (zt_v_mem_write(z, rc + 4 + 10 * n + 6, v + 6, 2))
+		return;
+	for (i = 0; i < 4; i++)
+		put_unaligned_le16(n, v + 2 * i);
+	if (zt_v_mem_write(z, rc + 74, v, 8) ||
+	    zt_v_mem_read(z, ZT_FW_STA(z->inj_sta) + 66, &stale, 1))
+		return;
+	stale |= 1;
+	zt_v_mem_write(z, ZT_FW_STA(z->inj_sta) + 66, &stale, 1);
+}
+
 /* .tx: the rate_config an injected frame asks for, 0 = none or the lowest rate */
 static u16 zt_inj_rate(struct zt_dev *z, const struct sk_buff *skb,
 		       const struct ieee80211_tx_info *info)
@@ -2870,6 +2932,7 @@ static void zt_inj_prepare(struct zt_dev *z, struct sk_buff *skb)
 		zt_inj_drop(z);
 		goto out;
 	}
+	zt_inj_apply(z);
 	z->inj_rate = rate;
 	m->sta = z->inj_sta;
 out:
@@ -4796,15 +4859,11 @@ static void zt_v_drain_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
 
 static void zt_v_tick_arm(struct zt_dev *z)
 {
-	u8 b[9];
+	const u8 cnt = 0xff;
 
 	mutex_lock(&z->lock);
-	if (READ_ONCE(z->alive) && z->fw_bcn_vif != 0xff) {
-		put_unaligned_le32(ZT_FW_VIF(z->fw_bcn_vif) + ZT_FW_VIF_CSA_CNT, b);
-		put_unaligned_le32(1, b + 4);
-		b[8] = 0xff;
-		zt_v_msg(z, 0x044a, b, sizeof(b), true, NULL, 0, NULL);
-	}
+	if (READ_ONCE(z->alive) && z->fw_bcn_vif != 0xff)
+		zt_v_mem_write(z, ZT_FW_VIF(z->fw_bcn_vif) + ZT_FW_VIF_CSA_CNT, &cnt, 1);
 	mutex_unlock(&z->lock);
 }
 

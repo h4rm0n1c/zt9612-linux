@@ -22,7 +22,7 @@
 - Several interfaces on one adapter, all on one channel: up to two APs and one station. The kernel gives each its own MAC address; one you choose may differ from the adapter's only in bits 1 and 2 of the first byte. Tested: two APs with a client joining each, and two adapters that are AP and client to each other at once. The firmware's second beacon never reaches the air, so the driver sends that one, about 1 ms after the first.
 - Active monitor: the adapter acknowledges frames sent to the monitor interface's MAC. On Linux 6.12 mac80211 does not tune a lone active monitor: bring up a plain monitor first and set the channel on that one.
 - Injected unicast frames report whether they were acknowledged.
-- Injection at the requested rate (OFDM, HT, VHT; 20/40/80 MHz) on a monitor-only adapter. The first frame after a rate change still goes at the previous rate, because the firmware switches when a frame is confirmed, and retries may step down.
+- Injection at the requested rate (OFDM, HT, VHT; 20/40/80 MHz) on a monitor-only adapter. The firmware would use a new rate only from the second frame on; the driver applies it at once. Checked over the air with the rate changing on every frame.
 
 ### Not supported
 - Client power saving. The firmware dozes but does not wake for beacons, and the link is lost within 3 seconds. The Windows driver leaves it off too.
