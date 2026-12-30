@@ -977,7 +977,9 @@ static int zt_write_blocks(struct zt_dev *z, u32 addr, const u8 *data, u32 len)
  * before each tone, and in some starts a few percent of the resets leave the
  * receive path dead until the next one. The tone detector then reads I = Q = 0,
  * which the firmware takes for the lowest power, so a search ends on a wrong
- * value. zt_fw_fix[] repeats the reset and the reading. Source and details:
+ * value. zt_fw_fix[] repeats the reset and the reading. A reading can also be
+ * far too weak instead; the RC code search, which gives up on one such reading,
+ * gets the median of nine measurements. Source and details:
  * firmware/detector-fix.S.
  */
 #define ZT_FW_CRC	0xd8e70840	/* zt9612_fw.bin, 219076 bytes */
@@ -995,7 +997,23 @@ static const u8 zt_fw_fix[] = {
 	0x07, 0xff, 0x89, 0x66, 0x63, 0x7f, 0xd6, 0x00, 0x05, 0x07, 0x05, 0x06,
 	0x23, 0xaa, 0xe7, 0xfe, 0x23, 0xa8, 0xc7, 0xfe, 0x01, 0x45, 0xef, 0x60,
 	0xde, 0xb6, 0xef, 0x60, 0xbe, 0x8f, 0x6f, 0x60, 0x9e, 0xb8, 0x23, 0xaa,
-	0x07, 0xfe, 0x01, 0x45, 0x6f, 0x60, 0xde, 0xbc,
+	0x07, 0xfe, 0x01, 0x45, 0x6f, 0x60, 0xde, 0xbc, 0x39, 0x71, 0x06, 0xde,
+	0x22, 0xdc, 0x26, 0xda, 0xae, 0x84, 0x01, 0x44, 0x01, 0x45, 0xa6, 0x85,
+	0xef, 0x90, 0x3e, 0xda, 0x93, 0x17, 0x24, 0x00, 0x8a, 0x97, 0x63, 0x89,
+	0x27, 0x00, 0x03, 0xa7, 0xc7, 0xff, 0x63, 0x75, 0xe5, 0x00, 0x98, 0xc3,
+	0xf1, 0x17, 0xc5, 0xbf, 0x88, 0xc3, 0x05, 0x04, 0x25, 0x47, 0xe3, 0x1d,
+	0xe4, 0xfc, 0x42, 0x45, 0xf2, 0x50, 0x62, 0x54, 0xd2, 0x54, 0x21, 0x61,
+	0x82, 0x80,
+};
+
+/* the three calls of the RC ratio measurement, now jal rc_median */
+static const struct {
+	u32 addr;
+	u8 jal[4];
+} zt_fw_rc[] = {
+	{ 0x610e1e68, { 0xef, 0x60, 0x41, 0x13 } },
+	{ 0x610e1e72, { 0xef, 0x60, 0xa1, 0x12 } },
+	{ 0x610e1ef0, { 0xef, 0x60, 0xc1, 0x0a } },
 };
 
 static void zt_fw_put(u8 *sec, u32 addr, const u8 *p, u32 n)
@@ -1009,7 +1027,8 @@ static void zt_fw_put(u8 *sec, u32 addr, const u8 *p, u32 n)
 /* A corrected copy of the image, NULL if it is not the known version */
 static u8 *zt_fw_fixed(struct zt_dev *z, const struct firmware *fw)
 {
-	u8 *d;
+	u8 *d, *sec;
+	int i;
 
 	if (!fw_fix)
 		return NULL;
@@ -1022,8 +1041,11 @@ static u8 *zt_fw_fixed(struct zt_dev *z, const struct firmware *fw)
 		return NULL;
 	memcpy(d, fw->data, fw->size);
 	/* one section, its file offset in the first table entry */
-	zt_fw_put(d + get_unaligned_le32(d + 9 + 15), ZT_FW_HOOK, zt_fw_hook, sizeof(zt_fw_hook));
-	zt_fw_put(d + get_unaligned_le32(d + 9 + 15), ZT_FW_FIX, zt_fw_fix, sizeof(zt_fw_fix));
+	sec = d + get_unaligned_le32(d + 9 + 15);
+	zt_fw_put(sec, ZT_FW_HOOK, zt_fw_hook, sizeof(zt_fw_hook));
+	zt_fw_put(sec, ZT_FW_FIX, zt_fw_fix, sizeof(zt_fw_fix));
+	for (i = 0; i < ARRAY_SIZE(zt_fw_rc); i++)
+		zt_fw_put(sec, zt_fw_rc[i].addr, zt_fw_rc[i].jal, sizeof(zt_fw_rc[i].jal));
 	z->fw_fixed = true;
 	return d;
 }

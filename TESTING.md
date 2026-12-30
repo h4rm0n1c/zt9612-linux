@@ -69,7 +69,14 @@ Each start calibrated six times in a row, two adapters. "Bad start": one in whic
 | Corrected by the driver, bad start (3105 readings repeated) | B | 6 | 0 |
 | Corrected by the driver, bad start (1828 readings repeated) | A | 6 | 5 |
 
-The five failures on adapter A, and the one in a good start, are all the RC search; the LO leakage results were complete in all 96. So the correction removes the empty results, but the RC search can still fail in a bad start, also after `cal_retry` repeats. Beacons heard from an access point did not differ clearly between failed and good calibrations. After the last starts, links on 2.4 and 5 GHz passed 40 of 40 pings in each direction.
+The six failures are all the RC search. In a bad start a reading can also be thousands of times too weak instead of zero, which that version did not notice. The RC search now uses the median of nine measurements. With that:
+
+| Start | Calibrations | RC search failed | With wrong LO leakage values |
+|---|---|---|---|
+| Good | 162 | 0 | 0 |
+| Bad (3 starts, both adapters) | 18 | 0 | 18 |
+
+**Not solved:** in every calibration of a bad start, 1 to 8 of the 40 LO leakage values were still wrong (more than 4 steps from that adapter's median). The driver does not notice them, and repeating the calibration does not help, because a start stays good or bad. About 1 start in 10 was bad. Other calibration results may be affected in the same way; that was not checked. Beacons heard from an access point did not differ clearly between failed and good calibrations. After the last starts, links on 2.4 and 5 GHz passed 40 of 40 pings in each direction.
 
 Client power saving was tried and removed: with the radio really asleep, the first connection after a firmware load was lost every time (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
 
