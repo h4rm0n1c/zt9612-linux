@@ -89,8 +89,6 @@ module_param(rx_urbs, int, 0444);
 MODULE_PARM_DESC(rx_urbs, "bulk-IN reads kept in flight, 8..384 (default 384 as the vendor; each holds a 16 KB buffer)");
 
 /* scanning */
-#define ZT_MAX_SCAN_CH	48		/* 2.4 GHz 14 + 5 GHz 25; the vendor scans 39 channels */
-#define ZT_SCAN_DWELL_MS 120		/* per channel */
 #define T_RX_DATA0	0x0000		/* RX frames, 48-byte descriptor */
 #define T_RX_DATA4	0x0004		/* RX frames, 52-byte descriptor */
 
@@ -164,13 +162,6 @@ struct zt_dev {
 	unsigned long		last_hb;
 	u32			hb_seq;
 
-	/* hw_scan: one work item steps through the channels */
-	struct work_struct	scan_work;
-	u16			scan_freqs[ZT_MAX_SCAN_CH];
-	int			scan_nfreqs;
-	u16			scan_freq;
-	bool			scan_aborted;
-	bool			scan_running;
 
 	/* MM_SET_FILTER value, rwnx_send_set_filter formula */
 	u32			rx_filter;
@@ -185,10 +176,15 @@ struct zt_dev {
 	struct kref		ref;	/* probe + each open /dev/zt9612-N */
 
 	/* firmware VIF created by add_interface */
-	u8			fw_vif_type;
-	u8			fw_vif_mac[ETH_ALEN];
-	u8			fw_vif_inst;
-	bool			fw_vif_valid;
+	u8			fw_vif_inst;	/* the last one added, for frames without a vif */
+	u8			mon_inst;	/* the monitor's VIF, 0xff = none */
+	struct ieee80211_vif	*mon_vif;
+	struct mac_address	macs[3];	/* what the MAC mask below allows */
+	struct work_struct	tick_work;
+	u8			tick_left;
+	u16			bcn_sn;		/* sequence control of host-sent beacons */
+	unsigned long		tick_when;	/* last beacon tick */
+	u8			fw_bcn_vif;	/* VIF whose beacon the firmware sends, 0xff = none */
 	/* station mode: the AP's firmware sta_idx, for frames without TX metadata */
 	u8			sta_idx;
 	bool			sta_valid;
@@ -227,7 +223,7 @@ struct zt_dev {
 	/* AP mode: beacon template push and per-interval BC/MC release */
 	struct work_struct	bcn_work;
 	struct ieee80211_vif	*bcn_vif;
-	bool			bcn_on;
+	unsigned long		bcn_map;	/* firmware VIFs that beacon */
 	struct hrtimer		bcn_timer;
 	u16			bcn_int;	/* TU */
 
@@ -313,7 +309,6 @@ static int zt_v_tx_skb(struct zt_dev *z, struct sk_buff *skb);
 static void zt_v_free(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_buff *skb);
 
 static void zt_note_msg(struct zt_dev *z, const u8 *frame, int len);
-static int zt_scan_setup(struct zt_dev *z);
 
 /*
  * MAC RX filter (MM_SET_FILTER_REQ 0x000e, u32), as the vendor Windows driver
@@ -1477,12 +1472,11 @@ v_done:
 	freq = get_unaligned_le16(d + 0x2A);
 	chan = freq ? ieee80211_get_channel(z->hw->wiphy, freq) : NULL;
 	if (!chan) {
-		/* a frequency outside the registered bands: use the scan channel,
+		/* a frequency outside the registered bands: use the current one,
 		 * or mac80211 drops the frame for want of a channel
 		 */
-		freq = READ_ONCE(z->scan_freq);
-		if (!freq)
-			freq = 2412;
+		chan = READ_ONCE(z->hw->conf.chandef.chan);
+		freq = chan ? chan->center_freq : 2412;
 		chan = ieee80211_get_channel(z->hw->wiphy, freq);
 	}
 	st->freq = freq;
@@ -1568,6 +1562,11 @@ static void zt_rx_complete(struct urb *urb)
 			if (mid == 0x0202 && len >= 18) {	/* beacon sent, { vif, CSA count } */
 				struct zt_v_bl c = { .idx = rxb[16] };
 
+				if (READ_ONCE(z->bcn_vif) && rxb[16] == READ_ONCE(z->fw_bcn_vif)) {
+					WRITE_ONCE(z->tick_when, jiffies);
+					WRITE_ONCE(z->tick_left, rxb[17]);
+					queue_work(system_highpri_wq, &z->tick_work);
+				}
 				if (rxb[17] <= 1)
 					ieee80211_iterate_active_interfaces_atomic(z->hw,
 						IEEE80211_IFACE_ITER_NORMAL, zt_v_csa_iter, &c);
@@ -1844,7 +1843,7 @@ static ssize_t zt_dbg_bcn_write(struct file *f, const char __user *ub, size_t n,
 {
 	struct zt_dev *z = f->private_data;
 
-	if (READ_ONCE(z->bcn_on))
+	if (READ_ONCE(z->bcn_map))
 		schedule_work(&z->bcn_work);
 	return n;
 }
@@ -2388,8 +2387,11 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 		unsigned long fl;
 		int k;
 
-		WRITE_ONCE(z->bcn_on, false);
+		WRITE_ONCE(z->bcn_map, 0);
+		WRITE_ONCE(z->bcn_vif, NULL);
+		WRITE_ONCE(z->fw_bcn_vif, 0xff);
 		hrtimer_cancel(&z->bcn_timer);
+		cancel_work_sync(&z->tick_work);
 		cancel_work_sync(&z->bcn_work);
 		/*
 		 * Let an in-flight TX pass finish first, or it could park a new
@@ -2439,6 +2441,7 @@ struct zt_sta {
 	u16 ba_ssn[IEEE80211_NUM_TIDS];		/* txq+0x56: ssn saved at TX_START */
 	unsigned long ack_when;	/* last data frame sent outside an A-MPDU for its ACK report */
 	u8 ack_fails;		/* such reports without an ACK in a row */
+	bool tim;		/* frames wait for it: its bit in the beacon */
 };
 
 static struct zt_vif *zt_vif(struct ieee80211_vif *vif)
@@ -2773,7 +2776,7 @@ static int zt_inj_add(struct zt_dev *z, const u8 *mac, bool vht)	/* z->lock held
 	put_unaligned_le32(0xffff, p + 0x1c);
 	put_unaligned_le16(0xffff, p + 0x24);
 	memcpy(p + 0x26, mac, ETH_ALEN);
-	p[0x2d] = z->fw_vif_inst;
+	p[0x2d] = z->mon_inst;
 	ret = zt_v_msg(z, 0x000a, p, sizeof(p), true, r, 3, &rl);
 	if (ret || rl < 3 || r[2] || r[0] >= ZT_FW_STAS) {
 		dev_warn(&z->intf->dev, "injection: STA_ADD ret %d status %u\n", ret, r[2]);
@@ -2795,7 +2798,7 @@ static u16 zt_inj_rate(struct zt_dev *z, const struct sk_buff *skb,
 	u8 low = info->band == NL80211_BAND_5GHZ ? 4 : 0;
 	u16 c, bw = 0;
 
-	if (z->fw_vif_type != 4 || !(info->flags & IEEE80211_TX_CTL_INJECTED) ||
+	if (READ_ONCE(z->mon_inst) == 0xff || !(info->flags & IEEE80211_TX_CTL_INJECTED) ||
 	    !(info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT) || r->idx < 0 ||
 	    skb->len < 24 || is_multicast_ether_addr(h->addr1))
 		return 0;
@@ -2837,7 +2840,7 @@ static void zt_inj_prepare(struct zt_dev *z, struct sk_buff *skb)
 	vht = ZT_RATE_FMT(rate) == 4;
 
 	mutex_lock(&z->lock);
-	if (!READ_ONCE(z->alive) || !z->fw_vif_valid || z->fw_vif_type != 4 ||
+	if (!READ_ONCE(z->alive) || z->mon_inst == 0xff ||
 	    !z->hw->conf.chandef.chan)
 		goto out;
 	known = z->inj_sta < ZT_FW_STAS && ether_addr_equal(z->inj_mac, h->addr1);
@@ -2873,6 +2876,49 @@ out:
 	mutex_unlock(&z->lock);
 }
 
+/*
+ * A further VIF's MAC must match the first one's outside this mask (0x610d8488);
+ * only the first four bytes have one. Bits 1 and 2 of the first byte give the
+ * addresses in z->macs.
+ */
+#define ZT_REG_MAC_LOW_MASK	0x26b00018
+#define ZT_MAC_MASK		0x06
+
+static void zt_v_mac_mask(struct zt_dev *z)	/* z->lock held */
+{
+	u8 b[12];
+
+	put_unaligned_le32(ZT_REG_MAC_LOW_MASK, b);
+	put_unaligned_le32(4, b + 4);
+	put_unaligned_le32(ZT_MAC_MASK, b + 8);
+	if (zt_v_msg(z, 0x0442, b, sizeof(b), true, NULL, 0, NULL))
+		dev_warn(&z->intf->dev, "MAC address mask: no CFM, one interface only\n");
+}
+
+static void zt_v_tx_beacon(struct zt_dev *z, struct ieee80211_vif *vif);
+static void zt_v_fw_bcn_renew(struct zt_dev *z);
+
+/*
+ * No more beacons for vif. If the firmware sent them, it takes over the other AP:
+ * true, and the caller calls zt_v_fw_bcn_renew() without z->lock.
+ */
+static bool zt_v_bcn_stop(struct zt_dev *z, struct ieee80211_vif *vif)
+{
+	struct ieee80211_vif *other = z->bcn_vif;
+	u8 v = zt_vif(vif)->vif_idx;
+
+	clear_bit(v, &z->bcn_map);
+	if (other == vif) {
+		WRITE_ONCE(z->bcn_vif, NULL);
+		return false;
+	}
+	if (z->fw_bcn_vif != v)
+		return false;
+	WRITE_ONCE(z->bcn_vif, NULL);
+	WRITE_ONCE(z->fw_bcn_vif, other ? zt_vif(other)->vif_idx : 0xff);
+	return other;
+}
+
 static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct zt_dev *z = zt_from_hw(hw);
@@ -2895,18 +2941,16 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 	if (!READ_ONCE(z->alive))
 		return 0;
 	mutex_lock(&z->lock);
-	/* the firmware takes the MAC it ACKs from ADD_IF only */
-	if (z->fw_vif_valid && z->fw_vif_type == type &&
-	    ether_addr_equal(z->fw_vif_mac, vif->addr)) {
-		zt_vif(vif)->vif_idx = z->fw_vif_inst;
-		goto out;	/* the vendor init's STA VIF serves the station */
-	}
-	if (z->fw_vif_valid) {
+	/*
+	 * The firmware takes one monitor. An active one (with a MAC to ACK for)
+	 * replaces mac80211's plain one, which receives without a VIF too.
+	 */
+	if (type == 4 && z->mon_inst != 0xff) {
 		zt_inj_drop(z);
-		/* MM_REMOVE_IF_REQ 0x0008 { u8 inst_nbr } (FUN_14001f638) */
-		if (zt_cmd_fifo(z, 0x0008, &z->fw_vif_inst, 1, 0x0009, 1000))
-			dev_warn(&z->intf->dev, "MM_REMOVE_IF(%u): no CFM\n", z->fw_vif_inst);
-		z->fw_vif_valid = false;
+		if (zt_cmd_fifo(z, 0x0008, &z->mon_inst, 1, 0x0009, 1000))
+			dev_warn(&z->intf->dev, "MM_REMOVE_IF(%u): no CFM\n", z->mon_inst);
+		zt_vif(z->mon_vif)->vif_idx = 0xff;
+		WRITE_ONCE(z->mon_inst, 0xff);
 	}
 	/* MM_ADD_IF_REQ 0x0006 { u8 type; u8 mac[6]; u8 p2p } (packed, ztop path) */
 	req[0] = type;
@@ -2914,19 +2958,23 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 	req[7] = vif->p2p;
 	ret = zt_cmd_fifo_resp(z, 0x0006, req, 8, 0x0007, 1000, resp, sizeof(resp), &rlen);
 	if (ret || rlen < 2 || resp[1]) {
-		dev_warn(&z->intf->dev, "MM_ADD_IF type %u failed: ret %d rlen %u cfm %*ph\n",
-			 type, ret, rlen, min_t(int, rlen, 8), resp);
+		dev_warn(&z->intf->dev, "MM_ADD_IF type %u %pM failed: ret %d rlen %u cfm %*ph\n",
+			 type, vif->addr, ret, rlen, min_t(int, rlen, 8), resp);
 		ret = -EIO;
 		goto out;
 	}
-	z->fw_vif_type = type;
-	ether_addr_copy(z->fw_vif_mac, vif->addr);
+	if (type == 4) {
+		z->mon_vif = vif;
+		WRITE_ONCE(z->mon_inst, resp[0]);
+	}
+	zt_v_mac_mask(z);
 	z->fw_vif_inst = resp[0];
-	z->fw_vif_valid = true;
 	zt_vif(vif)->vif_idx = resp[0];
 	dev_dbg(&z->intf->dev, "fw vif: type %u inst %u\n", type, resp[0]);
 out:
 	mutex_unlock(&z->lock);
+	if (!ret && type == 2)
+		zt_v_fw_bcn_renew(z);
 	return ret;
 }
 
@@ -2935,34 +2983,38 @@ static void zt_mac_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vi
 	struct zt_dev *z = zt_from_hw(hw);
 
 	dev_dbg(&z->intf->dev, "mac80211: remove_interface\n");
-	if (READ_ONCE(z->bcn_vif) == vif) {
-		WRITE_ONCE(z->bcn_on, false);
-		WRITE_ONCE(z->bcn_vif, NULL);
-		hrtimer_cancel(&z->bcn_timer);
+	if (vif->type == NL80211_IFTYPE_AP) {
+		bool renew;
+
+		mutex_lock(&z->lock);
+		renew = zt_v_bcn_stop(z, vif);
+		mutex_unlock(&z->lock);
+		if (renew)
+			zt_v_fw_bcn_renew(z);
+		if (!READ_ONCE(z->bcn_map))
+			hrtimer_cancel(&z->bcn_timer);
+		cancel_work_sync(&z->tick_work);
 		cancel_work_sync(&z->bcn_work);
 	}
 	if (!READ_ONCE(z->alive))
 		return;
 	/* rwnx_ops_remove_interface (FUN_140001360): MM_REMOVE_IF(vif_idx) */
 	mutex_lock(&z->lock);
-	if (z->fw_vif_valid && z->fw_vif_inst == zt_vif(vif)->vif_idx) {
-		zt_inj_drop(z);
-		if (zt_cmd_fifo(z, 0x0008, &z->fw_vif_inst, 1, 0x0009, 1000))
-			dev_warn(&z->intf->dev, "MM_REMOVE_IF(%u): no CFM\n", z->fw_vif_inst);
-		else
-			dev_dbg(&z->intf->dev, "remove a vif, vif_idx=%u\n", z->fw_vif_inst);
-		z->fw_vif_valid = false;
+	if (zt_vif(vif)->vif_idx == 0xff) {	/* add_interface gave its VIF away */
+		mutex_unlock(&z->lock);
+		return;
 	}
+	if (zt_vif(vif)->vif_idx == z->mon_inst) {
+		zt_inj_drop(z);
+		WRITE_ONCE(z->mon_inst, 0xff);
+	}
+	if (zt_cmd_fifo(z, 0x0008, &zt_vif(vif)->vif_idx, 1, 0x0009, 1000))
+		dev_warn(&z->intf->dev, "MM_REMOVE_IF(%u): no CFM\n", zt_vif(vif)->vif_idx);
+	else
+		dev_dbg(&z->intf->dev, "remove a vif, vif_idx=%u\n", zt_vif(vif)->vif_idx);
 	mutex_unlock(&z->lock);
 }
 
-/* set channel: vendor 12-byte parameters (first field 1 on 5 GHz) */
-/*
- * MM_SET_CHANNEL_REQ from a chandef, as the vendor ztop path builds it
- * (usbwifi_ndis650.sys FUN_140004ba8): { u8 band; u8 type (bw2chnl);
- * u16 prim20; u16 center1; u16 center2; u16 flags (NO_IR 1, RADAR 4);
- * s8 tx_power (max_power, <=127); u8 phy_idx }.
- */
 static int zt_set_chandef(struct zt_dev *z, const struct cfg80211_chan_def *cd)
 {
 	static const u8 bw2chnl[] = {
@@ -3203,7 +3255,7 @@ static void zt_v_tx_meta(struct zt_dev *z, struct ieee80211_sta *sta, struct sk_
 	u16 fc = skb->len >= 2 ? get_unaligned_le16(skb->data) : 0;
 
 	BUILD_BUG_ON(sizeof(struct zt_txmeta) > sizeof(info->control.rates));
-	m.vif = vif ? zt_vif(vif)->vif_idx : z->fw_vif_inst;
+	m.vif = vif && zt_vif(vif)->vif_idx != 0xff ? zt_vif(vif)->vif_idx : z->fw_vif_inst;
 	m.sta = (sta && zt_sta(sta)->valid) ? zt_sta(sta)->sta_idx : 0xff;
 	m.qn = skb_get_queue_mapping(skb) & 3;		/* VO0 VI1 BE2 BK3 */
 	/*
@@ -3738,158 +3790,31 @@ static void zt_mac_configure_filter(struct ieee80211_hw *hw, unsigned int change
 /* ------------------------------------------------------------------ scanning */
 
 /*
- * Scan preamble, step by step as the vendor sends it:
- *   SET_IDLE(0) -> 0x0104(1) -> SET_FILTER(98860215) -> SET_FILTER(88860215)
- *   -> 0x0104(0) -> SET_IDLE(1) -> SET_IDLE(0) -> 0x0104(1) -> SET_FILTER(98860215)
- * Each waits for its CFM.
+ * mac80211 scans in software, as under Windows (rwnx_ops_sw_scan_start
+ * FUN_1400029b0, _complete FUN_140002a10): it changes channel, sends the probe
+ * requests and opens the RX filter. The firmware sends no beacons in between.
  */
-static int zt_scan_setup(struct zt_dev *z)
-{
-	u8 f1[4], f2[4];	/* vendor sequence: scan-promiscuous, then the current filter */
-	u8 v;
-
-	put_unaligned_le32(z->rx_filter | NXMAC_ACCEPT_OTHER_BSSID, f1);
-	put_unaligned_le32(z->rx_filter, f2);
-
-	v = 0;
-	if (zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000))
-		return -EIO;
-	v = 1;
-	if (zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000))
-		return -EIO;
-	if (zt_cmd_fifo(z, 0x000e, f1, 4, 0x000f, 1000))
-		return -EIO;
-	if (zt_cmd_fifo(z, 0x000e, f2, 4, 0x000f, 1000))
-		return -EIO;
-	v = 0;
-	if (zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000))
-		return -EIO;
-	v = 1;
-	if (zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000))
-		return -EIO;
-	v = 0;
-	if (zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000))
-		return -EIO;
-	v = 1;
-	if (zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000))
-		return -EIO;
-	if (zt_cmd_fifo(z, 0x000e, f1, 4, 0x000f, 1000))
-		return -EIO;
-	return 0;
-}
-
-static void zt_scan_work(struct work_struct *w)
-{
-	struct zt_dev *z = container_of(w, struct zt_dev, scan_work);
-	bool aborted = false, done = false;
-	u8 chan[12];
-	int i;
-
-	mutex_lock(&z->lock);
-	if (!READ_ONCE(z->alive)) {
-		aborted = true;
-		goto out;
-	}
-	z->rx_beacons = 0;
-	z->rx_probe_resp = 0;
-	dev_dbg(&z->intf->dev, "scan: start, %d channels\n", z->scan_nfreqs);
-	if (zt_scan_setup(z)) {
-		dev_warn(&z->intf->dev, "scan: preamble failed\n");
-		aborted = true;
-		goto out;
-	}
-	for (i = 0; i < z->scan_nfreqs; i++) {
-		u16 f = z->scan_freqs[i];
-
-		if (!READ_ONCE(z->alive) || z->scan_aborted) {
-			aborted = true;
-			break;
-		}
-		memset(chan, 0, sizeof(chan));
-		/*
-		 * The band flag follows the frequency, band = (freq > 2500) ? 1 : 0,
-		 * in every vendor SET_CHANNEL; with a 2.4 GHz band and a 5 GHz
-		 * frequency the firmware confirms but does not switch.
-		 */
-		put_unaligned_le16(f > 2500 ? 1 : 0, chan + 0);
-		put_unaligned_le16(f, chan + 2);
-		put_unaligned_le16(f, chan + 4);
-		put_unaligned_le16(20, chan + 10);
-		WRITE_ONCE(z->scan_freq, f);
-		if (zt_cmd_fifo(z, 0x0010, chan, 12, 0x0011, 1000))
-			dev_warn(&z->intf->dev, "scan: no CFM for channel %u\n", f);
-		msleep(20);			/* settle (vendor SET_CHANNEL -> TX median 16 ms) */
-		msleep(ZT_SCAN_DWELL_MS);
-	}
-	done = !aborted;
-	/*
-	 * Back to the operating channel. mac80211 never retunes after a hw scan:
-	 * __ieee80211_scan_completed -> ieee80211_hw_conf_chan compares against
-	 * the chanctx chandef, which a hw scan leaves unchanged, so without this
-	 * an associated station stays on the last scanned channel. Done while
-	 * SCAN_STATE is still 1, so the fw also reports that channel's survey.
-	 */
-	if (READ_ONCE(z->alive) && z->hw && z->hw->conf.chandef.chan)
-		zt_set_chandef(z, &z->hw->conf.chandef);
-	/*
-	 * zt_scan_setup() woke the MAC with SET_IDLE(0); hand idle back to
-	 * mac80211, finished or aborted. The vendor never sends SET_IDLE here:
-	 * it scans in software and idle follows rwnx_ops_config. mac80211 does
-	 * not count a hw scan as activity (__ieee80211_recalc_idle), so
-	 * conf.flags is its own view: idle when unassociated, awake once a
-	 * channel context exists. A fixed SET_IDLE(1) here put an associated
-	 * station's receiver to sleep with nothing to wake it. z->lock orders
-	 * this against zt_mac_config's CHANGE_IDLE, so the last word is
-	 * mac80211's either way.
-	 */
-	if (READ_ONCE(z->alive) && z->hw) {
-		u8 v = !!(z->hw->conf.flags & IEEE80211_CONF_IDLE);
-
-		if (zt_cmd_fifo(z, 0x0022, &v, 1, 0x0023, 1000))
-			dev_warn(&z->intf->dev, "scan: MM_SET_IDLE(%u): no CFM\n", v);
-	}
-	if (READ_ONCE(z->alive)) {
-		u8 v = 0;	/* vendor sw_scan_complete: 0x0104{0}; fw beacons stop while 1 */
-
-		zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000);
-	}
-out:
-	WRITE_ONCE(z->scan_freq, 0);
-	WRITE_ONCE(z->scan_running, false);
-	dev_dbg(&z->intf->dev, "scan: %s, %lu beacons, %lu probe responses\n",
-		done ? "done" : "aborted", z->rx_beacons, z->rx_probe_resp);
-	mutex_unlock(&z->lock);
-
-	if (READ_ONCE(z->alive) && z->hw) {
-		/* takes a struct cfg80211_scan_info, not a bool */
-		struct cfg80211_scan_info info = { .aborted = aborted };
-
-		ieee80211_scan_completed(z->hw, &info);
-	}
-}
-
-static int zt_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-			  struct ieee80211_scan_request *hw_req)
+static void zt_mac_sw_scan_start(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+				 const u8 *mac_addr)
 {
 	struct zt_dev *z = zt_from_hw(hw);
-	struct cfg80211_scan_request *req = &hw_req->req;
-	int i;
-
-	if (READ_ONCE(z->scan_running))
-		return -EBUSY;
-	if (req->n_channels == 0 || req->n_channels > ZT_MAX_SCAN_CH)
-		return -EINVAL;
+	u8 v = 1;
 
 	mutex_lock(&z->lock);
-	for (i = 0; i < req->n_channels; i++)
-		z->scan_freqs[i] = req->channels[i]->center_freq;
-	z->scan_nfreqs = req->n_channels;
-	z->scan_aborted = false;
-	WRITE_ONCE(z->scan_running, true);
+	if (READ_ONCE(z->alive) && zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000))
+		dev_warn(&z->intf->dev, "scan start: no CFM\n");
 	mutex_unlock(&z->lock);
+}
 
-	schedule_work(&z->scan_work);
-	return 0;
+static void zt_mac_sw_scan_complete(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+	struct zt_dev *z = zt_from_hw(hw);
+	u8 v = 0;
+
+	mutex_lock(&z->lock);
+	if (READ_ONCE(z->alive) && zt_cmd_fifo(z, 0x0104, &v, 1, 0x0105, 1000))
+		dev_warn(&z->intf->dev, "scan end: no CFM\n");
+	mutex_unlock(&z->lock);
 }
 
 /*
@@ -4463,7 +4388,8 @@ static void zt_v_tim_work(struct work_struct *w)
 		put_unaligned_le16(t.aid, b + 1);
 		b[3] = t.set;
 		mutex_lock(&z->lock);
-		if (READ_ONCE(z->alive))
+		/* mac80211 puts the TIM into a beacon the host sends */
+		if (READ_ONCE(z->alive) && t.vif == z->fw_bcn_vif)
 			zt_v_msg(z, 0x0042, b, 4, false, NULL, 0, NULL);
 		mutex_unlock(&z->lock);
 	}
@@ -4475,6 +4401,7 @@ static int zt_v_mac_set_tim(struct ieee80211_hw *hw, struct ieee80211_sta *sta, 
 	struct zt_tim_req t = { .vif = zt_sta(sta)->vif_idx, .set = set, .aid = sta->aid };
 	unsigned long fl;
 
+	WRITE_ONCE(zt_sta(sta)->tim, set);
 	spin_lock_irqsave(&z->tim_lock, fl);
 	if ((u8)(z->tim_head - z->tim_tail) < ARRAY_SIZE(z->tim_q))
 		z->tim_q[z->tim_head++ % ARRAY_SIZE(z->tim_q)] = t;
@@ -4607,8 +4534,6 @@ static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	return 0;
 }
 
-static void zt_v_tx_beacon(struct zt_dev *z, struct ieee80211_vif *vif);
-
 struct zt_v_stas {
 	struct ieee80211_vif *vif;
 	int n;
@@ -4630,6 +4555,7 @@ static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif 
 {
 	struct zt_dev *z = zt_from_hw(hw);
 	struct zt_vif *zv = zt_vif(vif);
+	bool renew = false;
 	u8 v = zv->vif_idx;
 
 	dev_dbg(&z->intf->dev, "bss_info: changed=%#llx vif %u type %d\n",
@@ -4660,13 +4586,23 @@ static void zt_v_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif 
 			zt_cmd_fifo(z, 0x0022, &b, 1, 0x0023, 1000);
 			zt_cmd_fifo(z, 0x0104, &b, 1, 0x0105, 1000);
 		}
-		WRITE_ONCE(z->bcn_vif, info->enable_beacon ? vif : NULL);
-		WRITE_ONCE(z->bcn_on, info->enable_beacon);
-		z->bcn_int = info->beacon_int;
-		zt_v_bcn_arm(z, info->enable_beacon);
+		if (info->enable_beacon) {
+			z->bcn_int = info->beacon_int;
+			if (fw_bcn && z->fw_bcn_vif == 0xff)
+				WRITE_ONCE(z->fw_bcn_vif, v);
+			else
+				WRITE_ONCE(z->bcn_vif, vif);
+			set_bit(v, &z->bcn_map);
+		} else {
+			renew = zt_v_bcn_stop(z, vif);
+		}
+		zt_v_bcn_arm(z, READ_ONCE(z->bcn_map));
 	}
 	mutex_unlock(&z->lock);
-	if (changed & BSS_CHANGED_BEACON)	/* mod_params +0x8b */
+	if (renew)
+		zt_v_fw_bcn_renew(z);
+	/* mod_params +0x8b; the host-sent one is built anew each time */
+	if ((changed & BSS_CHANGED_BEACON) && vif != READ_ONCE(z->bcn_vif))
 		zt_v_tx_beacon(z, vif);
 	mutex_lock(&z->lock);
 	if (changed & BSS_CHANGED_BASIC_RATES) {
@@ -4718,18 +4654,12 @@ out:
 	mutex_unlock(&z->lock);
 }
 
-/* fw_bcn=0: the host times the beacons and sends them as mgmt frames */
-static bool zt_v_bcn_fallback(struct zt_dev *z)
-{
-	return !fw_bcn;
-}
-
 static enum hrtimer_restart zt_v_bcn_timer(struct hrtimer *t)
 {
 	struct zt_dev *z = container_of(t, struct zt_dev, bcn_timer);
 	unsigned int tu = z->bcn_int ? z->bcn_int : 100;
 
-	if (!READ_ONCE(z->bcn_on) || !READ_ONCE(z->alive))
+	if (!READ_ONCE(z->bcn_map) || !READ_ONCE(z->alive))
 		return HRTIMER_NORESTART;
 	schedule_work(&z->bcn_work);
 	hrtimer_forward_now(t, ns_to_ktime((u64)tu * 1024 * 1000));
@@ -4759,8 +4689,13 @@ static void zt_v_push_beacon(struct zt_dev *z, struct ieee80211_vif *vif, bool d
 	}
 	/* beacon_get sets NO_ACK; sta 0xff, hw queue 4 from fc in zt_v_fill_desc */
 	zt_v_tx_meta(z, NULL, skb);
-	if (zt_v_bcn_fallback(z))
+	if (vif == READ_ONCE(z->bcn_vif)) {
+		struct ieee80211_hdr *h = (void *)skb->data;
+
 		ZT_TXM(skb)->qn |= 5 << 4;
+		z->bcn_sn += 0x10;	/* mac80211 leaves a beacon's number to the driver */
+		h->seq_ctrl = cpu_to_le16(z->bcn_sn);
+	}
 	mutex_lock(&z->lock);
 	ret = zt_v_tx_skb(z, skb);
 	mutex_unlock(&z->lock);
@@ -4798,18 +4733,117 @@ static void zt_v_tx_beacon(struct zt_dev *z, struct ieee80211_vif *vif)
 	zt_v_push_beacon(z, vif, false);
 }
 
+static void zt_v_tim_iter(void *data, struct ieee80211_sta *sta)
+{
+	struct zt_dev *z = data;
+
+	if (zt_sta(sta)->valid && zt_sta(sta)->vif_idx == READ_ONCE(z->fw_bcn_vif))
+		zt_v_mac_set_tim(z->hw, sta, READ_ONCE(zt_sta(sta)->tim));
+}
+
+struct zt_v_fwb {
+	u8 idx;
+	struct ieee80211_vif *vif;
+};
+
+static void zt_v_fwb_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+{
+	struct zt_v_fwb *c = data;
+
+	if (vif->type == NL80211_IFTYPE_AP && zt_vif(vif)->vif_idx == c->idx)
+		c->vif = vif;
+}
+
+/*
+ * Give the firmware its AP's beacon and TIM again. ADD_IF takes the number of APs
+ * as the new one's beacon slot (0x610d84fc), which the remaining AP may already
+ * have, and clears the slot.
+ */
+static void zt_v_fw_bcn_renew(struct zt_dev *z)	/* without z->lock; wiphy mutex held */
+{
+	struct zt_v_fwb c = { .idx = READ_ONCE(z->fw_bcn_vif) };
+
+	if (c.idx == 0xff)
+		return;
+	ieee80211_iterate_active_interfaces_mtx(z->hw, IEEE80211_IFACE_ITER_NORMAL,
+						zt_v_fwb_iter, &c);
+	if (!c.vif)
+		return;
+	zt_v_tx_beacon(z, c.vif);
+	ieee80211_iterate_stations_atomic(z->hw, zt_v_tim_iter, z);
+}
+
+static void zt_v_drain_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+{
+	struct zt_dev *z = data;
+
+	if (vif->type == NL80211_IFTYPE_AP && vif != READ_ONCE(z->bcn_vif) &&
+	    test_bit(zt_vif(vif)->vif_idx, &z->bcn_map))
+		zt_v_bcn_drain(z, vif);		/* only queues */
+}
+
 /* once per beacon interval: host beacon (fw_bcn=0), then the buffered BC/MC */
+/*
+ * The firmware chains the beacons of two APs, and the MAC reports both as sent,
+ * but only the first is on the air (measured: either one alone is). So the
+ * firmware beacons for one AP and the host sends the other's as a plain frame
+ * right behind it. The tick is the 0x0202 that the firmware sends with each
+ * beacon while its CSA counter, vif+0xa2, is not 0: without a counter offset
+ * (+0xa3) the beacon itself stays as it is (0x610db00c).
+ */
+#define ZT_FW_VIF(n)		(0x610faed0 + 184 * (n))
+#define ZT_FW_VIF_CSA_CNT	0xa2
+
+static void zt_v_tick_arm(struct zt_dev *z)
+{
+	u8 b[9];
+
+	mutex_lock(&z->lock);
+	if (READ_ONCE(z->alive) && z->fw_bcn_vif != 0xff) {
+		put_unaligned_le32(ZT_FW_VIF(z->fw_bcn_vif) + ZT_FW_VIF_CSA_CNT, b);
+		put_unaligned_le32(1, b + 4);
+		b[8] = 0xff;
+		zt_v_msg(z, 0x044a, b, sizeof(b), true, NULL, 0, NULL);
+	}
+	mutex_unlock(&z->lock);
+}
+
+static void zt_v_tick_work(struct work_struct *w)
+{
+	struct zt_dev *z = container_of(w, struct zt_dev, tick_work);
+	struct ieee80211_vif *vif = READ_ONCE(z->bcn_vif);
+
+	if (!vif || !READ_ONCE(z->alive))
+		return;
+	/* the firmware prepares its beacon 4 ms before the TBTT; sleeping stations
+	 * listen from the TBTT on
+	 */
+	usleep_range(4200, 4400);
+	zt_v_push_beacon(z, vif, true);
+	/* a real channel switch counts down to 0; the timer below takes over then */
+	if (READ_ONCE(z->tick_left) < 8 && !vif->bss_conf.csa_active)
+		zt_v_tick_arm(z);
+}
+
 static void zt_v_bcn_work(struct work_struct *w)
 {
 	struct zt_dev *z = container_of(w, struct zt_dev, bcn_work);
 	struct ieee80211_vif *vif = READ_ONCE(z->bcn_vif);
+	unsigned int tu = z->bcn_int ? z->bcn_int : 100;
 
-	if (!READ_ONCE(z->bcn_on) || !vif || !READ_ONCE(z->alive))
+	if (!READ_ONCE(z->bcn_map) || !READ_ONCE(z->alive))
 		return;
-	if (fw_bcn)
-		zt_v_bcn_drain(z, vif);
-	else
+	ieee80211_iterate_active_interfaces_atomic(z->hw, IEEE80211_IFACE_ITER_NORMAL,
+						   zt_v_drain_iter, z);
+	if (!vif)
+		return;
+	if (READ_ONCE(z->fw_bcn_vif) == 0xff) {		/* fw_bcn=0 */
 		zt_v_push_beacon(z, vif, true);
+	} else if (time_after(jiffies, READ_ONCE(z->tick_when) + 2 * msecs_to_jiffies(tu) + 1)) {
+		zt_v_push_beacon(z, vif, true);
+		if (!vif->bss_conf.csa_active)
+			zt_v_tick_arm(z);
+	}
 }
 
 static const struct ieee80211_ops zt_mac_ops = {
@@ -4824,7 +4858,8 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.wake_tx_queue = zt_mac_wake_tx_queue,
 	.bss_info_changed = zt_v_bss_info_changed,
 	/* passive scan: listen for beacons, no probe requests */
-	.hw_scan = zt_mac_hw_scan,
+	.sw_scan_start = zt_mac_sw_scan_start,
+	.sw_scan_complete = zt_mac_sw_scan_complete,
 	.ampdu_action = zt_v_mac_ampdu_action,
 	.set_key = zt_v_mac_set_key,
 	.sta_add = zt_v_mac_sta_add,
@@ -4847,10 +4882,24 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.switch_vif_chanctx = ieee80211_emulate_switch_vif_chanctx,
 };
 
+/* one channel; a third AP is a fatal firmware assert (0x610d84f2) */
+static const struct ieee80211_iface_limit zt_limits[] = {
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) },
+	{ .max = 2, .types = BIT(NL80211_IFTYPE_AP) },
+};
+
+static const struct ieee80211_iface_combination zt_comb = {
+	.limits = zt_limits,
+	.n_limits = ARRAY_SIZE(zt_limits),
+	.max_interfaces = 3,
+	.num_different_channels = 1,
+	.beacon_int_infra_match = true,	/* one beacon interval register, 0x26b00064 */
+};
+
 static void zt_mac_register(struct zt_dev *z)
 {
 	struct ieee80211_hw *hw;
-	int ret;
+	int ret, i;
 
 	hw = ieee80211_alloc_hw(sizeof(struct zt_dev *), &zt_mac_ops);
 	if (!hw) {
@@ -4876,6 +4925,12 @@ static void zt_mac_register(struct zt_dev *z)
 	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
 	hw->wiphy->features |= NL80211_FEATURE_ACTIVE_MONITOR;
 	hw->wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH;	/* AP: see 0x0202 */
+	/*
+	 * No SUPPORTS_PS: with SET_PS_MODE 0x0030 the firmware dozes (0x610d1048) but
+	 * never wakes for a beacon, and the link is lost within 3 s. After earlier
+	 * traffic a stale flag (0x610fb444 bit 3) keeps it awake, and it only tells the
+	 * AP that it sleeps. The Windows driver never sends it either (0x140006bb0).
+	 */
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MONITOR);
 	hw->wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
 	/* vendor FUN_140003f60 hw flags that do not change the TX skb shape;
@@ -4896,10 +4951,19 @@ static void zt_mac_register(struct zt_dev *z)
 	dev_dbg(&z->intf->dev,
 		"vendor caps: HT40 SGI LDPC STBC GF, VHT80 MCS0-9, HE MCS0-11, %ux%u\n",
 		ZT_TX_NSS, ZT_RX_NSS);
-	hw->wiphy->max_scan_ssids = 1;
 	hw->queues = 4;
 	hw->max_mtu = ZT_MAX_MTU;
 	SET_IEEE80211_PERM_ADDR(hw, z->mac);
+	for (i = 0; i < ARRAY_SIZE(z->macs); i++) {
+		static const u8 flip[] = { 0, 0x02, 0x06 };	/* within ZT_MAC_MASK */
+
+		ether_addr_copy(z->macs[i].addr, z->mac);
+		z->macs[i].addr[0] ^= flip[i];
+	}
+	hw->wiphy->addresses = z->macs;
+	hw->wiphy->n_addresses = ARRAY_SIZE(z->macs);
+	hw->wiphy->iface_combinations = &zt_comb;
+	hw->wiphy->n_iface_combinations = 1;
 	/*
 	 * The wiphy needs its parent device, or cfg80211_get_drvinfo() (ethtool
 	 * driver info, queried by NetworkManager) dereferences NULL.
@@ -4959,16 +5023,18 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	init_completion(&z->rx_done);
 	z->alive = true;		/* USB I/O allowed from here on */
 	INIT_DELAYED_WORK(&z->hb_work, zt_hb_work);
-	INIT_WORK(&z->scan_work, zt_scan_work);
 	INIT_WORK(&z->tx_work, zt_tx_work);
 	INIT_WORK(&z->ba_work, zt_v_ba_work);
 	spin_lock_init(&z->ba_lock);
 	INIT_WORK(&z->tim_work, zt_v_tim_work);
 	INIT_WORK(&z->rc_work, zt_v_rc_work);
 	z->inj_sta = 0xff;
+	z->mon_inst = 0xff;
+	z->fw_bcn_vif = 0xff;
 	spin_lock_init(&z->tim_lock);
 	spin_lock_init(&z->surv_lock);
 	INIT_WORK(&z->bcn_work, zt_v_bcn_work);
+	INIT_WORK(&z->tick_work, zt_v_tick_work);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	hrtimer_setup(&z->bcn_timer, zt_v_bcn_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 #else
@@ -5070,8 +5136,6 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 err_kfifo:
 	usb_set_intfdata(intf, NULL);
 	WRITE_ONCE(z->alive, false);
-	z->scan_aborted = true;
-	cancel_work_sync(&z->scan_work);
 	cancel_delayed_work_sync(&z->hb_work);
 	if (zt_rx_stop(z))		/* leaked, avoid use-after-free */
 		return ret;
@@ -5102,8 +5166,6 @@ static void zt_disconnect(struct usb_interface *intf)
 	 * 4) reap the RX URBs (bounded wait, see zt_rx_stop).
 	 */
 	WRITE_ONCE(z->alive, false);
-	z->scan_aborted = true;
-	cancel_work_sync(&z->scan_work);	/* the scan may be switching channels */
 	if (z->txe)
 		wake_up_all(&z->txe_wait);	/* zt_v_txe_get sees !alive */
 	cancel_work_sync(&z->tx_work);		/* finish in-flight TX submission */
@@ -5125,9 +5187,9 @@ static void zt_disconnect(struct usb_interface *intf)
 #endif
 	zt_mac_unregister(z);		/* also removes the debugfs files */
 	/* works mac80211 callbacks queue; none can be queued again after unregister */
-	cancel_work_sync(&z->scan_work);
 	cancel_work_sync(&z->tim_work);
 	cancel_work_sync(&z->rc_work);
+	cancel_work_sync(&z->tick_work);
 	cancel_work_sync(&z->bcn_work);
 	cancel_work_sync(&z->tx_work);
 	cancel_work_sync(&z->ba_work);

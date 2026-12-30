@@ -58,7 +58,7 @@ Everything is in `driver/zt9612.c`, top to bottom:
    EP5-OUT. Messages use the vendor's packed layouts (`zt_v_*` helpers, each
    citing the vendor function it mirrors). The firmware's message ids are its
    own, not the upstream rwnx numbering.
-3. **mac80211**: STA, AP and monitor interfaces; `hw_scan`; firmware rate
+3. **mac80211**: STA, AP and monitor interfaces; software scan; firmware rate
    control (`HAS_RATE_CONTROL`); hardware CCMP/CCMP-256; firmware-generated
    beacons; ACK reports (0x0211); per-station TX rate (0x0601); connection
    loss (0x0201); channel survey (0x020c).

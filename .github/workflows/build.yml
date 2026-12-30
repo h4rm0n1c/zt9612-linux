@@ -53,7 +53,8 @@ jobs:
             if [ "$v" = debug ]; then flags="DEBUG=1"; else flags=""; fi
             # shellcheck disable=SC2086
             make -C driver W=1 $flags modules 2>&1 | tee "build-$v.log"
-            if grep -E '(warning|error):' "build-$v.log"; then
+            # not the kernel build system's notes about compiler and pahole versions
+            if grep -E '(warning|error):' "build-$v.log" | grep -vE '^warning: (the compiler|pahole version) differs'; then
               echo "::error::$v build has compiler warnings"; exit 1
             fi
             cp driver/zt9612.ko "zt9612-$v.ko"
