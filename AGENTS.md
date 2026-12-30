@@ -85,8 +85,9 @@ follow the same pattern; never wait unbounded in `usb_kill_urb()`.
    - `BCN_CHANGE` longer than 512 bytes;
    - RX filter bit 5 (accept error frames);
    - anything that writes eFuse (`WR_*_EFUSE`), which is permanent.
-4. `RRM_CFG_RATE_INFO` 0x0500 (fixed rate) left an AP adapter not beaconing
-   until a reboot in testing; keep it out of the driver.
+4. `RRM_CFG_RATE_INFO` 0x0500: only the one-station form (type 0) is allowed,
+   and only for injection. AP mode still beaconed after it on both bands. An
+   earlier debug session left an AP not beaconing; which form did it is unknown.
 5. Recovery: a fatal assert or a stopped heartbeat makes the watchdog reset the
    chip back to disc mode, ready for a fresh firmware download. An adapter
    switched to Wi-Fi mode without firmware stays there; loading the driver

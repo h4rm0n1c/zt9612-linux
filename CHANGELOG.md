@@ -7,6 +7,21 @@
 
 ## [Unreleased]
 
+### Fixed
+- Channel switching as an AP (`hostapd_cli chan_switch`) did not work: the driver did not advertise it, had no `switch_vif_chanctx`, and did not read the firmware's countdown (0x0202). Tested 2.4 GHz channel 6 to 1 and 5 GHz 80 to 40 MHz, with the client following.
+- Data frames were counted as ACKed once they were on USB, so `tx failed` stayed 0 even with the client gone. Unaggregated unicast frames now use the firmware's ACK report. The firmware has none for A-MPDU members, so in a BA session one frame per 100 ms, and each EAPOL frame, is sent on its own to get one; after two failures in a row aggregated frames count as failed until one succeeds. No throughput cost was measured.
+- `iw dev` showed 20 dBm whatever TX power was set. It now shows the power the firmware reports.
+- Width and stream changes for a client (0x0106) wait for the firmware's reply.
+- A cipher the chip refuses (GCMP) is asked for once, not for every key.
+- Builds on kernels 6.13 and newer: `link_sta_rc_update`, `hrtimer_setup`. (Not yet compiled there.)
+- Injected beacons were never transmitted: they went to the queue the firmware takes its beacon template from.
+- The firmware interface is recreated when the MAC address changes; it used to keep acknowledging the old one.
+
+### Added
+- Active monitor: the adapter acknowledges frames sent to the monitor interface's MAC. On Linux 6.12 mac80211 does not tune a lone active monitor: bring up a plain monitor first and set the channel on that one.
+- Injected unicast frames report whether they were acknowledged.
+- Injection at the requested rate (OFDM, HT, VHT; 20/40/80 MHz) on a monitor-only adapter. The first frame after a rate change still goes at the previous rate, because the firmware switches when a frame is confirmed, and retries may step down.
+
 > 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
 
 ## [0.4.2] - 2026-12-30

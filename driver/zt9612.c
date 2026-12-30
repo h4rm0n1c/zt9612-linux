@@ -130,6 +130,7 @@ struct zt_txmeta;
 #define ZT_HID_WAIT	1	/* sent, waiting for the report */
 #define ZT_HID_ACKED	2	/* reported before the USB completion ran */
 #define ZT_HID_FAILED	3
+#define ZT_ACK_SAMPLE	(HZ / 10)	/* see zt_v_tx_meta() */
 #define ZT_HID_TMO	(6 * HZ)	/* the firmware tries for up to 5 s (BK lifetime) */
 
 struct zt_dev {
@@ -185,6 +186,7 @@ struct zt_dev {
 
 	/* firmware VIF created by add_interface */
 	u8			fw_vif_type;
+	u8			fw_vif_mac[ETH_ALEN];
 	u8			fw_vif_inst;
 	bool			fw_vif_valid;
 	/* station mode: the AP's firmware sta_idx, for frames without TX metadata */
@@ -237,6 +239,13 @@ struct zt_dev {
 	spinlock_t		tim_lock;	/* tim_q ring, rc_q / rc_pend */
 	struct zt_tim_req	tim_q[16];
 	u8			tim_head, tim_tail;
+
+	/* injection at a set rate: the receiver as a firmware station, under lock */
+	u8			inj_mac[ETH_ALEN];
+	u16			inj_rate;	/* rate_config set for it */
+	u8			inj_sta;	/* its sta_idx, 0xff = none */
+
+	u16			no_cipher;	/* KEY_ADD ciphers this chip refused */
 
 	/* 0x0601: current TX rate_config per firmware sta_idx */
 	u16			tx_rate_cfg[10];
@@ -294,6 +303,7 @@ struct zt_v_cqm {
 };
 
 static void zt_v_bcn_loss_iter(void *data, u8 *mac, struct ieee80211_vif *vif);
+static void zt_v_csa_iter(void *data, u8 *mac, struct ieee80211_vif *vif);
 static void zt_v_cqm_iter(void *data, u8 *mac, struct ieee80211_vif *vif);
 
 static void zt_v_ack_report(struct zt_dev *z, const u8 *p, int len);
@@ -392,8 +402,8 @@ MODULE_PARM_DESC(msg_trace, "log every firmware message sent: id, length and the
  *   (gated in the firmware only by MP_MODE, fw 0x610fc360)
  *   WR_WIFI_REG 0x0442 / WR_WIFI_MEM 0x044a {u32 addr, u32 len, data} into
  *   the eFuse controller at 0x2000c000, which bypasses that gate
- * plus FORCE_IDLE 0x0300 and RRM_CFG_RATE_INFO 0x0500, which leave the
- * firmware unusable until a power cycle.
+ * plus FORCE_IDLE 0x0300 (the firmware jumps to its parameter) and every form
+ * of RRM_CFG_RATE_INFO 0x0500 but the rate of one station.
  */
 #define ZT_EFUSE_CTRL		0x2000c000
 #define ZT_EFUSE_CTRL_END	0x2000d000
@@ -408,8 +418,10 @@ static bool zt_msg_forbidden(const u8 *msg, size_t len)
 	id = get_unaligned_le16(msg);
 	switch (id) {
 	case 0x0484: case 0x0488: case 0x048c:
-	case 0x0300: case 0x0500:
+	case 0x0300:
 		return true;
+	case 0x0500:	/* only one station's own rate; the other types are untested */
+		return len < 8 + 13 || msg[8 + 4] || msg[8 + 3] || msg[8 + 2] >= ZT_FW_STAS;
 	case 0x0442: case 0x044a:
 		if (len < 16)
 			return true;	/* refuse what cannot be checked */
@@ -1005,6 +1017,7 @@ struct zt_txmeta {
 #define ZT_TXF_HWKEY	BIT(0)
 #define ZT_TXF_AMPDU	BIT(1)
 #define ZT_TXF_NOACK	BIT(3)
+#define ZT_TXF_RATE	BIT(7)	/* injected: w18[15:0] = rate_config, see zt_inj_prepare() */
 #define ZT_TXF_NOCCK	BIT(6)
 
 /*
@@ -1024,7 +1037,7 @@ module_param(fw_bcn, int, 0644);
 MODULE_PARM_DESC(fw_bcn, "1 = firmware transmits beacons from the template (default); 0 = host timer sends them as mgmt frames");
 static int ack_rep = 1;
 module_param(ack_rep, int, 0644);
-MODULE_PARM_DESC(ack_rep, "request firmware ACK reports (0x0211) for non-aggregated mgmt/null frames (default 1)");
+MODULE_PARM_DESC(ack_rep, "request firmware ACK reports (0x0211) for non-aggregated unicast frames (default 1)");
 static int survey = 1;
 module_param(survey, int, 0644);
 MODULE_PARM_DESC(survey, "channel survey from the fw 0x020c reports (iw survey dump, hostapd ACS)");
@@ -1550,6 +1563,14 @@ static void zt_rx_complete(struct urb *urb)
 
 				ieee80211_iterate_active_interfaces_atomic(z->hw,
 					IEEE80211_IFACE_ITER_NORMAL, zt_v_cqm_iter, &c);
+				goto resubmit;
+			}
+			if (mid == 0x0202 && len >= 18) {	/* beacon sent, { vif, CSA count } */
+				struct zt_v_bl c = { .idx = rxb[16] };
+
+				if (rxb[17] <= 1)
+					ieee80211_iterate_active_interfaces_atomic(z->hw,
+						IEEE80211_IFACE_ITER_NORMAL, zt_v_csa_iter, &c);
 				goto resubmit;
 			}
 			if (mid == 0x020c) {
@@ -2406,6 +2427,7 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 struct zt_vif {
 	u8 vif_idx;
 	u8 txpower_idx, txpower;	/* MM 0x2c CFM, vendor vif+0x362/0x363 */
+	bool txpower_ok;
 	struct ieee80211_tx_queue_params txq[4];	/* vendor vif+0xa98 */
 };
 
@@ -2415,6 +2437,8 @@ struct zt_sta {
 	u16 paid_gid;				/* (paid << 6) | gid, sta+0x16c/0x16e */
 	unsigned long ba_tried;			/* TIDs none_tx_status has started BA on */
 	u16 ba_ssn[IEEE80211_NUM_TIDS];		/* txq+0x56: ssn saved at TX_START */
+	unsigned long ack_when;	/* last data frame sent outside an A-MPDU for its ACK report */
+	u8 ack_fails;		/* such reports without an ACK in a row */
 };
 
 static struct zt_vif *zt_vif(struct ieee80211_vif *vif)
@@ -2446,6 +2470,16 @@ static void zt_v_bcn_loss_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
 		ieee80211_beacon_loss(vif);
 }
 
+/* 0x0202 with count 1: the last beacon on the old channel is out */
+static void zt_v_csa_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+{
+	struct zt_v_bl *c = data;
+
+	if (vif->type == NL80211_IFTYPE_AP && zt_vif(vif)->vif_idx == c->idx &&
+	    vif->bss_conf.csa_active)
+		ieee80211_csa_finish(vif, 0);
+}
+
 static void zt_v_cqm_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
 {
 	struct zt_v_cqm *c = data;
@@ -2461,6 +2495,10 @@ static void zt_v_cqm_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
 #define ZT_RC_BW	BIT(0)
 #define ZT_RC_NSS	BIT(3)
 
+static int zt_v_sta_del(struct zt_dev *z, u8 sta_idx);
+static void zt_v_txe_flush(struct zt_dev *z);
+static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
+		    u8 *resp, u16 rmax, u16 *rlen);
 static int zt_v_sta_rc_update(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed, u8 bw,
 			      u8 nss);
 
@@ -2636,8 +2674,14 @@ static void zt_v_mac_sta_statistics(struct ieee80211_hw *hw, struct ieee80211_vi
 }
 
 static void zt_v_mac_sta_rc_update(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+				   struct ieee80211_link_sta *link_sta, u32 changed)
+{
+	struct ieee80211_sta *sta = link_sta->sta;
+#else
 				   struct ieee80211_sta *sta, u32 changed)
 {
+#endif
 	struct zt_dev *z = zt_from_hw(hw);
 	struct zt_sta *zs = zt_sta(sta);
 	struct zt_rc_req *r;
@@ -2685,6 +2729,150 @@ static void zt_v_rc_work(struct work_struct *w)
 	}
 }
 
+/*
+ * Injection at a chosen rate. The TX descriptor has no rate field, and the
+ * firmware sends a frame without a station at the lowest rate (0x610e8ea8). A
+ * station's frames go at its fixed rate (RRM_CFG_RATE_INFO type 0, 0x610ebcc2),
+ * so the receiver is registered on the monitor VIF and its rate set before the
+ * frame is handed over. Frames the firmware still holds for that receiver take
+ * the new rate too, and its retries may step down from the set rate.
+ *
+ * rate_config: mcs [3:0], VHT nss - 1 [6:4], bw [8:7], short GI [9] (non-HT:
+ * long preamble [10]), format [13:11] (0 non-HT, 2 HT, 4 VHT).
+ */
+#define ZT_RATE_FMT(r)	(((r) >> 11) & 7)
+
+static void zt_inj_drop(struct zt_dev *z)	/* z->lock held */
+{
+	u8 idx = z->inj_sta;
+
+	z->inj_sta = 0xff;
+	if (idx < ZT_FW_STAS && zt_v_sta_del(z, idx))
+		dev_warn(&z->intf->dev, "injection: STA_DEL(%u) failed\n", idx);
+}
+
+static int zt_inj_add(struct zt_dev *z, const u8 *mac, bool vht)	/* z->lock held */
+{
+	bool g5 = z->hw->conf.chandef.chan->band == NL80211_BAND_5GHZ;
+	u8 p[0x30] = {}, r[3] = { 0, 0, 0xff };
+	u16 rl = 0;
+	int ret;
+
+	/* the rate-control block of zt_v_sta_body() for a 2x2 receiver */
+	p[0] = vht ? 4 : 2;
+	p[1] = vht ? 9 : 15;				/* mcs_max */
+	p[2] = g5 ? 4 : 0;				/* legacy index min, max */
+	p[3] = 11;
+	put_unaligned_le16(vht ? 0xfffa : 0xffff, p + 4);	/* 2 x MCS 0-9 / MCS 0-15 */
+	put_unaligned_le16(g5 ? 0x0ff0 : 0x0fff, p + 8);
+	p[10] = vht ? 2 : 1;				/* bw_max */
+	p[11] = 1;					/* two streams */
+	p[12] = 1;					/* short GI */
+	put_unaligned_le32(BIT(1) | (vht ? BIT(2) : 0), p + 0x14);
+	put_unaligned_le32(0xffff, p + 0x18);
+	put_unaligned_le32(0xffff, p + 0x1c);
+	put_unaligned_le16(0xffff, p + 0x24);
+	memcpy(p + 0x26, mac, ETH_ALEN);
+	p[0x2d] = z->fw_vif_inst;
+	ret = zt_v_msg(z, 0x000a, p, sizeof(p), true, r, 3, &rl);
+	if (ret || rl < 3 || r[2] || r[0] >= ZT_FW_STAS) {
+		dev_warn(&z->intf->dev, "injection: STA_ADD ret %d status %u\n", ret, r[2]);
+		return -EIO;
+	}
+	z->inj_sta = r[0];
+	ether_addr_copy(z->inj_mac, mac);
+	z->inj_rate = 0;
+	return 0;
+}
+
+/* .tx: the rate_config an injected frame asks for, 0 = none or the lowest rate */
+static u16 zt_inj_rate(struct zt_dev *z, const struct sk_buff *skb,
+		       const struct ieee80211_tx_info *info)
+{
+	const struct ieee80211_tx_rate *r = &info->control.rates[0];
+	const struct ieee80211_hdr *h = (const void *)skb->data;
+	enum nl80211_chan_width cw = z->hw->conf.chandef.width;
+	u8 low = info->band == NL80211_BAND_5GHZ ? 4 : 0;
+	u16 c, bw = 0;
+
+	if (z->fw_vif_type != 4 || !(info->flags & IEEE80211_TX_CTL_INJECTED) ||
+	    !(info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT) || r->idx < 0 ||
+	    skb->len < 24 || is_multicast_ether_addr(h->addr1))
+		return 0;
+	if (!(r->flags & (IEEE80211_TX_RC_VHT_MCS | IEEE80211_TX_RC_MCS)))
+		return r->idx && r->idx + low <= 11 ? BIT(10) | (r->idx + low) : 0;
+	if (r->flags & IEEE80211_TX_RC_VHT_MCS) {
+		u8 mcs = ieee80211_rate_get_vht_mcs(r), nss = ieee80211_rate_get_vht_nss(r);
+
+		if (mcs > 9 || nss > 2)
+			return 0;
+		c = 4 << 11 | (nss - 1) << 4 | mcs;
+	} else {
+		if (r->idx > 15)
+			return 0;
+		c = 2 << 11 | r->idx;
+	}
+	if (r->flags & IEEE80211_TX_RC_80_MHZ_WIDTH)
+		bw = 2;
+	else if (r->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
+		bw = 1;
+	bw = min_t(u16, bw, cw == NL80211_CHAN_WIDTH_80 ? 2 : cw == NL80211_CHAN_WIDTH_40 ? 1 : 0);
+	return c | bw << 7 | (r->flags & IEEE80211_TX_RC_SHORT_GI ? BIT(9) : 0);
+}
+
+/* tx_work, before the descriptor is built: receiver and rate into the firmware */
+static void zt_inj_prepare(struct zt_dev *z, struct sk_buff *skb)
+{
+	const struct ieee80211_hdr *h = (const void *)skb->data;
+	struct zt_txmeta *m = ZT_TXM(skb);
+	bool vht, known;
+	u8 b[13] = {};
+	u16 rate;
+
+	if (!ZT_TXM_OK(skb) || !(m->fl & ZT_TXF_RATE))
+		return;
+	rate = m->w18 & 0xffff;
+	m->w18 &= 0xffff0000;
+	m->fl &= ~ZT_TXF_RATE;
+	vht = ZT_RATE_FMT(rate) == 4;
+
+	mutex_lock(&z->lock);
+	if (!READ_ONCE(z->alive) || !z->fw_vif_valid || z->fw_vif_type != 4 ||
+	    !z->hw->conf.chandef.chan)
+		goto out;
+	known = z->inj_sta < ZT_FW_STAS && ether_addr_equal(z->inj_mac, h->addr1);
+	if (known && z->inj_rate == rate) {
+		m->sta = z->inj_sta;
+		goto out;
+	}
+	zt_v_txe_flush(z);		/* what is collected goes at the old rate */
+	/* a VHT station takes no HT rate (0x610e7d5a) */
+	if (!known || (z->inj_rate && vht != (ZT_RATE_FMT(z->inj_rate) == 4))) {
+		zt_inj_drop(z);
+		if (zt_inj_add(z, h->addr1, vht))
+			goto out;
+	}
+	b[2] = z->inj_sta;
+	b[6] = ZT_RATE_FMT(rate);
+	b[7] = rate & 0xf;
+	b[8] = (rate >> 7) & 3;
+	if (vht) {
+		b[9] = (rate >> 4) & 7;
+		b[10] = (rate >> 9) & 1;
+	} else {
+		b[9] = b[6] ? (rate >> 9) & 1 : (rate >> 10) & 1;
+	}
+	if (zt_v_msg(z, 0x0500, b, sizeof(b), true, NULL, 0, NULL)) {
+		dev_warn(&z->intf->dev, "injection: no CFM for the rate\n");
+		zt_inj_drop(z);
+		goto out;
+	}
+	z->inj_rate = rate;
+	m->sta = z->inj_sta;
+out:
+	mutex_unlock(&z->lock);
+}
+
 static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct zt_dev *z = zt_from_hw(hw);
@@ -2707,11 +2895,14 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 	if (!READ_ONCE(z->alive))
 		return 0;
 	mutex_lock(&z->lock);
-	if (z->fw_vif_valid && z->fw_vif_type == type) {
+	/* the firmware takes the MAC it ACKs from ADD_IF only */
+	if (z->fw_vif_valid && z->fw_vif_type == type &&
+	    ether_addr_equal(z->fw_vif_mac, vif->addr)) {
 		zt_vif(vif)->vif_idx = z->fw_vif_inst;
 		goto out;	/* the vendor init's STA VIF serves the station */
 	}
 	if (z->fw_vif_valid) {
+		zt_inj_drop(z);
 		/* MM_REMOVE_IF_REQ 0x0008 { u8 inst_nbr } (FUN_14001f638) */
 		if (zt_cmd_fifo(z, 0x0008, &z->fw_vif_inst, 1, 0x0009, 1000))
 			dev_warn(&z->intf->dev, "MM_REMOVE_IF(%u): no CFM\n", z->fw_vif_inst);
@@ -2729,6 +2920,7 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 		goto out;
 	}
 	z->fw_vif_type = type;
+	ether_addr_copy(z->fw_vif_mac, vif->addr);
 	z->fw_vif_inst = resp[0];
 	z->fw_vif_valid = true;
 	zt_vif(vif)->vif_idx = resp[0];
@@ -2754,6 +2946,7 @@ static void zt_mac_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vi
 	/* rwnx_ops_remove_interface (FUN_140001360): MM_REMOVE_IF(vif_idx) */
 	mutex_lock(&z->lock);
 	if (z->fw_vif_valid && z->fw_vif_inst == zt_vif(vif)->vif_idx) {
+		zt_inj_drop(z);
 		if (zt_cmd_fifo(z, 0x0008, &z->fw_vif_inst, 1, 0x0009, 1000))
 			dev_warn(&z->intf->dev, "MM_REMOVE_IF(%u): no CFM\n", z->fw_vif_inst);
 		else
@@ -2799,17 +2992,20 @@ static int zt_set_chandef(struct zt_dev *z, const struct cfg80211_chan_def *cd)
  * USB submission.
  */
 
-/* FUN_1400720f8 + FUN_140009658: host id 1..31 for frames needing a firmware confirm */
-static u8 zt_v_hid_get(struct zt_dev *z, struct sk_buff *skb)
+/*
+ * FUN_1400720f8 + FUN_140009658: host id 1..31 for frames needing a firmware confirm.
+ * Plain data (bulk) leaves 24..31 to management, null and EAPOL frames.
+ */
+static u8 zt_v_hid_get(struct zt_dev *z, struct sk_buff *skb, bool bulk)
 {
 	struct sk_buff *stale = NULL;
 	unsigned long fl;
-	u8 id = 0;
+	u8 id = 0, max = bulk ? 23 : 31;
 	int i;
 
 	spin_lock_irqsave(&z->hid_lock, fl);
-	for (i = 0; i < 31; i++) {
-		u8 k = 1 + (z->hid_next + i) % 31;
+	for (i = 0; i < max; i++) {
+		u8 k = 1 + (z->hid_next + i) % max;
 
 		if (z->hid_skb[k] && z->hid_st[k] == ZT_HID_WAIT &&
 		    time_after(jiffies, z->hid_when[k] + ZT_HID_TMO)) {
@@ -2828,7 +3024,7 @@ static u8 zt_v_hid_get(struct zt_dev *z, struct sk_buff *skb)
 	if (stale) {
 		ieee80211_tx_info_clear_status(IEEE80211_SKB_CB(stale));
 		IEEE80211_SKB_CB(stale)->status.rates[0].idx = -1;
-		ieee80211_tx_status_irqsafe(z->hw, stale);
+		ieee80211_tx_status_irqsafe(z->hw, stale);	/* says nothing about the station */
 	}
 	return id;
 }
@@ -2921,9 +3117,39 @@ static void zt_v_ba_work(struct work_struct *w)
 	}
 }
 
+/*
+ * Reports set the station's state; A-MPDU members, which have none, follow it:
+ * two failed reports in a row count as "not received" until one succeeds.
+ */
+static bool zt_v_ack_track(struct ieee80211_hw *hw, struct sk_buff *skb, bool acked, bool report)
+{
+	const struct ieee80211_hdr *h = (const void *)skb->data;
+	struct ieee80211_sta *sta;
+
+	if (skb->len < 24 || !ieee80211_is_data(h->frame_control) ||
+	    is_multicast_ether_addr(h->addr1))
+		return acked;
+	rcu_read_lock();
+	sta = ieee80211_find_sta_by_ifaddr(hw, h->addr1, h->addr2);
+	if (sta) {
+		u8 n = READ_ONCE(zt_sta(sta)->ack_fails);
+
+		if (report)
+			WRITE_ONCE(zt_sta(sta)->ack_fails, acked ? 0 : min(n + 1, 2));
+		else if (n >= 2)
+			acked = false;
+	}
+	rcu_read_unlock();
+	return acked;
+}
+
 static void zt_v_status(struct ieee80211_hw *hw, struct sk_buff *skb, bool acked, bool ampdu)
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	bool report = ZT_TXM_OK(skb) && ZT_TXM(skb)->hid;
+
+	if (report || ampdu)
+		acked = zt_v_ack_track(hw, skb, acked, report);
 
 	if (acked)
 		zt_v_ba_kick(hw, skb);
@@ -2980,6 +3206,12 @@ static void zt_v_tx_meta(struct zt_dev *z, struct ieee80211_sta *sta, struct sk_
 	m.vif = vif ? zt_vif(vif)->vif_idx : z->fw_vif_inst;
 	m.sta = (sta && zt_sta(sta)->valid) ? zt_sta(sta)->sta_idx : 0xff;
 	m.qn = skb_get_queue_mapping(skb) & 3;		/* VO0 VI1 BE2 BK3 */
+	/*
+	 * An injected beacon is one frame to send: queue 4 would make it the
+	 * firmware's beacon template (0x610d1d80) and never transmit it.
+	 */
+	if ((info->flags & IEEE80211_TX_CTL_INJECTED) && (fc & 0xfc) == 0x80)
+		m.qn |= 5 << 4;
 	m.tid = skb->priority & 0xf;
 	if (k) {
 		m.fl |= ZT_TXF_HWKEY;
@@ -2991,13 +3223,54 @@ static void zt_v_tx_meta(struct zt_dev *z, struct ieee80211_sta *sta, struct sk_
 		m.fl |= ZT_TXF_NOACK;
 	if ((info->flags & IEEE80211_TX_CTL_NO_CCK_RATE) && info->band == NL80211_BAND_2GHZ)
 		m.fl |= ZT_TXF_NOCCK;
+	/*
+	 * A frame without a station goes at the band's lowest rate; an injected
+	 * OFDM/HT/VHT rate gets at least OFDM (6 Mbit/s) then, see zt_inj_rate().
+	 */
+	if ((info->flags & IEEE80211_TX_CTL_INJECTED) && info->band == NL80211_BAND_2GHZ &&
+	    (info->control.flags & IEEE80211_TX_CTRL_RATE_INJECT) &&
+	    ((info->control.rates[0].flags & (IEEE80211_TX_RC_MCS | IEEE80211_TX_RC_VHT_MCS)) ||
+	     info->control.rates[0].idx > 3))
+		m.fl |= ZT_TXF_NOCCK;
 	m.w18 = (sta && zt_sta(sta)->valid && sta->deflink.vht_cap.vht_supported) ?
 		(u32)zt_sta(sta)->paid_gid << 16 : 0x003f0000;
-	/* the fw reports host-id frames in 0x0211 unless they go out in an A-MPDU */
-	if (!(m.fl & (ZT_TXF_NOACK | ZT_TXF_AMPDU)) && ack_rep &&
-	    (((fc & 0x0c) == 0x08 && (fc & 0x40)) ||			/* (QoS) null */
-	     ((fc & 0x0c) == 0 && (fc & 0xf0) != 0x40 && (fc & 0xf0) != 0x50)))
-		m.hid = zt_v_hid_get(z, skb);
+	if (m.sta == 0xff) {
+		u16 rate = zt_inj_rate(z, skb, info);
+
+		if (rate) {
+			m.fl |= ZT_TXF_RATE;
+			m.w18 |= rate;
+		}
+	}
+	/*
+	 * The fw reports host-id frames in 0x0211 unless they go out in an A-MPDU
+	 * (0x610d1452). The vendor asks for management and null frames only, and
+	 * calls data ACKed once it is on USB; here unicast data is asked for too.
+	 *
+	 * In a BA session one frame per ZT_ACK_SAMPLE, and each one user space wants
+	 * a status for, goes out on its own to get a report. The firmware expects such
+	 * gaps in the A-MPDU window: it lets the frames in flight finish and restarts
+	 * the window at the next number (0x610dfc84, 0x610d281a).
+	 */
+	if (ack_rep && sta && (m.fl & (ZT_TXF_AMPDU | ZT_TXF_NOACK)) == ZT_TXF_AMPDU &&
+	    ((info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) ||
+	     time_after(jiffies, READ_ONCE(zt_sta(sta)->ack_when) + ZT_ACK_SAMPLE))) {
+		m.hid = zt_v_hid_get(z, skb, false);
+		if (m.hid) {
+			m.fl &= ~ZT_TXF_AMPDU;
+			WRITE_ONCE(zt_sta(sta)->ack_when, jiffies);
+		}
+	} else if (!(m.fl & (ZT_TXF_NOACK | ZT_TXF_AMPDU)) && ack_rep) {
+		bool data = (fc & 0x0c) == 0x08 && !(fc & 0x40);
+
+		if ((info->flags & IEEE80211_TX_CTL_INJECTED) ||
+		    (data && skb->len >= 24 && !is_multicast_ether_addr(skb->data + 4)) ||
+		    ((fc & 0x0c) == 0x08 && (fc & 0x40)) ||		/* (QoS) null */
+		    ((fc & 0x0c) == 0 && (fc & 0xf0) != 0x40 && (fc & 0xf0) != 0x50))
+			m.hid = zt_v_hid_get(z, skb, data &&
+				!(info->flags & (IEEE80211_TX_CTL_REQ_TX_STATUS |
+						 IEEE80211_TX_CTL_INJECTED)));
+	}
 	memcpy(info->control.rates, &m, sizeof(m));
 }
 
@@ -3301,8 +3574,10 @@ static void zt_tx_work(struct work_struct *w)
 
 	for (;;) {
 		/* 1) frames queued by .tx */
-		while ((skb = skb_dequeue(&z->txq)))
+		while ((skb = skb_dequeue(&z->txq))) {
+			zt_inj_prepare(z, skb);
 			zt_tx_one(z, z->hw, skb, true);
+		}
 
 		/* 2) the TXQs woken since the last pass, each drained until empty */
 		/*
@@ -3617,9 +3892,6 @@ static int zt_mac_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	return 0;
 }
 
-static int zt_v_msg(struct zt_dev *z, u16 id, const void *b, u16 len, bool wait,
-		    u8 *resp, u16 rmax, u16 *rlen);
-
 /*
  * FUN_14001ee4c MM 0x28 { sta_idx; type 0 TX / 1 RX; tid; le16 bufsz; le16 ssn }
  * -> CFM { status }
@@ -3793,8 +4065,22 @@ static int zt_v_set_power(struct zt_dev *z, struct zt_vif *zv, s8 power)
 	if (!ret) {
 		zv->txpower_idx = r[0];	/* fw 0x610dfa02: cfm {u8 hw_pwr_idx; s8 dBm} */
 		zv->txpower = r[1];
+		zv->txpower_ok = rl >= 2;
 	}
 	return ret;
+}
+
+/* the power the firmware set, which can be below the one asked for */
+static int zt_v_mac_get_txpower(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+				unsigned int link_id,
+#endif
+				int *dbm)
+{
+	struct zt_vif *zv = zt_vif(vif);
+
+	*dbm = READ_ONCE(zv->txpower_ok) ? (s8)READ_ONCE(zv->txpower) : vif->bss_conf.txpower;
+	return *dbm == INT_MIN ? -EINVAL : 0;
 }
 
 /* FUN_14001f0b0 MM 0x4c { u8 vif; s8 thold; u8 hyst } */
@@ -3816,7 +4102,7 @@ static int zt_v_bss_color(struct zt_dev *z, u8 vif, u8 color, bool enabled, bool
 	return zt_v_msg(z, 0x005a, b, 5, true, NULL, 0, NULL);
 }
 
-/* FUN_14002021c MM 0x106 { u8 vif; u8 sta_idx; u8 changed; u8 bw; u8 nss; 0 }, non-blocking.
+/* FUN_14002021c MM 0x106 { u8 vif; u8 sta_idx; u8 changed; u8 bw; u8 nss; 0 }; the CFM 0x0107 is empty.
  * The vendor driver has the sender (rwnx_send_sta_rc_update) but never calls it, so the
  * encoding follows the firmware handler (0x610d99e2 -> 0x610e833e):
  *   changed bit 0 (IEEE80211_RC_BW_CHANGED): bw is read, else "unchanged";
@@ -3830,7 +4116,7 @@ static int zt_v_sta_rc_update(struct zt_dev *z, u8 vif, u8 sta_idx, u8 changed, 
 	u8 b[6] = { vif, sta_idx, changed & (ZT_RC_BW | ZT_RC_NSS), min_t(u8, bw, 2),
 		    min_t(u8, nss, 1), 0 };
 
-	return zt_v_msg(z, 0x0106, b, 6, false, NULL, 0, NULL);
+	return zt_v_msg(z, 0x0106, b, 6, true, NULL, 0, NULL);
 }
 
 /* FUN_14001fb6c MM 0x1a { u8 vif; u8 ac; u8 uapsd; u32 edca } - the vendor sends its own
@@ -4275,7 +4561,7 @@ static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	 */
 	if (cipher < 4 && cipher != 2)
 		return -EOPNOTSUPP;
-	if (cipher >= 6 && !hw_gcmp)
+	if ((cipher >= 6 && !hw_gcmp) || (READ_ONCE(z->no_cipher) & BIT(cipher)))
 		return -EOPNOTSUPP;
 
 	if (cmd == DISABLE_KEY) {
@@ -4298,6 +4584,8 @@ static int zt_v_mac_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		 */
 		dev_dbg(&z->intf->dev, "key_add: cipher %u status %u, software crypto\n",
 			cipher, cfm[0]);
+		if (cfm[0] == 1)	/* a chip property: do not ask again */
+			WRITE_ONCE(z->no_cipher, z->no_cipher | BIT(cipher));
 		return -EOPNOTSUPP;
 	}
 	key->hw_key_idx = cfm[1];
@@ -4497,6 +4785,9 @@ static void zt_v_bcn_drain(struct zt_dev *z, struct ieee80211_vif *vif)
 		skb_set_queue_mapping(skb, IEEE80211_AC_VO);
 		zt_mac_tx(z->hw, NULL, skb);
 	}
+	/* the firmware counts down in its own template and reports it in 0x0202; the
+	 * mac80211 copy is only complete with fw_bcn=0 or a count that starts at 1
+	 */
 	if (vif->bss_conf.csa_active && ieee80211_beacon_cntdwn_is_complete(vif, 0))
 		ieee80211_csa_finish(vif, 0);
 }
@@ -4538,7 +4829,12 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.set_key = zt_v_mac_set_key,
 	.sta_add = zt_v_mac_sta_add,
 	.sta_remove = zt_v_mac_sta_remove,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+	.link_sta_rc_update = zt_v_mac_sta_rc_update,
+#else
 	.sta_rc_update = zt_v_mac_sta_rc_update,
+#endif
+	.get_txpower = zt_v_mac_get_txpower,
 	.sta_statistics = zt_v_mac_sta_statistics,
 	.get_survey = zt_v_mac_get_survey,
 	.set_rts_threshold = zt_v_mac_set_rts,
@@ -4548,6 +4844,7 @@ static const struct ieee80211_ops zt_mac_ops = {
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,
 	.change_chanctx = ieee80211_emulate_change_chanctx,
+	.switch_vif_chanctx = ieee80211_emulate_switch_vif_chanctx,
 };
 
 static void zt_mac_register(struct zt_dev *z)
@@ -4577,6 +4874,8 @@ static void zt_mac_register(struct zt_dev *z)
 	hw->max_rx_aggregation_subframes = 64;
 	hw->max_tx_aggregation_subframes = 64;
 	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
+	hw->wiphy->features |= NL80211_FEATURE_ACTIVE_MONITOR;
+	hw->wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH;	/* AP: see 0x0202 */
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_MONITOR);
 	hw->wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
 	/* vendor FUN_140003f60 hw flags that do not change the TX skb shape;
@@ -4666,11 +4965,16 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	spin_lock_init(&z->ba_lock);
 	INIT_WORK(&z->tim_work, zt_v_tim_work);
 	INIT_WORK(&z->rc_work, zt_v_rc_work);
+	z->inj_sta = 0xff;
 	spin_lock_init(&z->tim_lock);
 	spin_lock_init(&z->surv_lock);
 	INIT_WORK(&z->bcn_work, zt_v_bcn_work);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+	hrtimer_setup(&z->bcn_timer, zt_v_bcn_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+#else
 	hrtimer_init(&z->bcn_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	z->bcn_timer.function = zt_v_bcn_timer;
+#endif
 	spin_lock_init(&z->hid_lock);
 	skb_queue_head_init(&z->txq);
 	spin_lock_init(&z->txq_lock);
