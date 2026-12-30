@@ -23,6 +23,8 @@
 #include <linux/usb.h>
 #include <linux/firmware.h>
 #include <linux/hex.h>
+#include <linux/crc32.h>
+#include <linux/mm.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
@@ -89,6 +91,14 @@ static int rx_urbs = ZT_RX_URBS;
 module_param(rx_urbs, int, 0444);
 MODULE_PARM_DESC(rx_urbs, "bulk-IN reads kept in flight, 8..384 (default 384 as the vendor; each holds a 16 KB buffer)");
 
+static bool fw_fix = true;
+module_param(fw_fix, bool, 0444);
+MODULE_PARM_DESC(fw_fix, "correct the firmware's calibration fault in the image while loading it (default 1; only the known firmware version is changed)");
+
+static int cal_retry = 2;
+module_param(cal_retry, int, 0444);
+MODULE_PARM_DESC(cal_retry, "repeat the radio calibration up to this many times when it failed at start-up, 0..5 (default 2; about 7 s each)");
+
 /* scanning */
 #define T_RX_DATA0	0x0000		/* RX frames, 48-byte descriptor */
 #define T_RX_DATA4	0x0004		/* RX frames, 52-byte descriptor */
@@ -139,6 +149,7 @@ struct zt_dev {
 	struct ieee80211_supported_band	bands[2];	/* 2.4, 5 GHz: see zt_band_init */
 	struct mutex		lock;		/* serialises all host->firmware messages */
 	bool			alive;		/* cleared on disconnect: no more USB I/O */
+	bool			fw_fixed;	/* the image was corrected, zt_fw_fix[] */
 	bool			mac_started;	/* between drv_start and drv_stop: RX may go up */
 	u8			ep_out;		/* EP8 bulk OUT: control messages */
 	u8			ep_in;		/* EP4 bulk IN: everything from the device */
@@ -745,7 +756,7 @@ static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen
 	return -ETIMEDOUT;
 }
 
-static int zt_run_init(struct zt_dev *z)
+static int zt_run_init_once(struct zt_dev *z)
 {
 	static const u8 zeros13[13];
 	static const u8 five_e[4][12] = {
@@ -806,6 +817,97 @@ static int zt_run_init(struct zt_dev *z)
 
 	zt_cmd(z, 0x0022, &one, 1, 0x0023, 3000, NULL, 0, NULL);
 	dev_dbg(&z->intf->dev, "init done, firmware running\n");
+	return 0;
+}
+
+/*
+ * The firmware calibrates the radio in the first MM_START only (0x610da170:
+ * it skips the PHY/RF init once the byte at ZT_FW_PHY_DONE is set) and reports
+ * no errors. The results show them:
+ * - LO leakage, 40 {I, Q} pairs: a dead receive path (see zt_fw_fix) reads as
+ *   power 0, the "best" value, so the search stays at its first code: {0, 0};
+ * - RC code: ZT_CAL_RC_NONE when the search found no bracket. That also happens
+ *   with a live receive path, so zt_fw_fix does not replace this check.
+ * Of 74 recorded starts 11 had one or both. The others had no {0, 0} pair and
+ * an RC code of 2 to 6.
+ */
+#define ZT_FW_PHY_DONE	0x610f84b0
+#define ZT_FW_CAL_LOFT	0x610fc000
+#define ZT_CAL_LOFT_N	40
+#define ZT_FW_CAL_RC	0x610fc2d0
+#define ZT_CAL_RC_NONE	16
+#define ZT_FW_REPEATS	0x610f7ff0	/* counted by zt_fw_fix[] */
+
+static int zt_init_mem_read(struct zt_dev *z, u32 addr, u8 *d, u8 n)
+{
+	u8 b[8], r[5 + 48];		/* CFM { u8 0; le32 len; data } */
+	u16 rl = 0;
+	int ret;
+
+	if (n > sizeof(r) - 5)
+		return -EINVAL;
+	put_unaligned_le32(addr, b);
+	put_unaligned_le32(n, b + 4);
+	ret = zt_cmd(z, 0x0448, b, sizeof(b), 0x0449, 1000, r, 5 + n, &rl);
+	if (ret)
+		return ret;
+	if (rl < 5 + n)
+		return -EIO;
+	memcpy(d, r + 5, n);
+	return 0;
+}
+
+/* 0: calibrated, 1: a calibration failed, < 0: could not tell */
+static int zt_cal_failed(struct zt_dev *z)
+{
+	u8 b[48], rc;
+	u8 rep[4] = {};
+	int i, j, ret, zero = 0;
+
+	ret = zt_init_mem_read(z, ZT_FW_CAL_RC, &rc, 1);
+	for (i = 0; !ret && i < ZT_CAL_LOFT_N; i += 8) {
+		ret = zt_init_mem_read(z, ZT_FW_CAL_LOFT + 6 * i, b, sizeof(b));
+		for (j = 0; !ret && j < sizeof(b); j += 6)
+			zero += !b[j] && !b[j + 1];
+	}
+	if (ret)
+		return ret;
+	if (z->fw_fixed)
+		zt_init_mem_read(z, ZT_FW_REPEATS, rep, sizeof(rep));
+	dev_dbg(&z->intf->dev,
+		"calibration: RC code %u, %d empty LO leakage results, %u readings repeated\n",
+		rc, zero, get_unaligned_le32(rep));
+	return zero || rc == ZT_CAL_RC_NONE;
+}
+
+static int zt_run_init(struct zt_dev *z)
+{
+	int max = clamp(cal_retry, 0, 5), try, ret, bad;
+	u8 b[9];
+
+	for (try = 0; ; try++) {
+		ret = zt_run_init_once(z);
+		if (ret)
+			return ret;
+		bad = zt_cal_failed(z);
+		if (bad <= 0 || try >= max)
+			break;
+		dev_info(&z->intf->dev, "radio calibration failed, repeating it (%d/%d)\n",
+			 try + 1, max);
+		/* have the next MM_START run the PHY/RF init and calibration again */
+		put_unaligned_le32(ZT_FW_PHY_DONE, b);
+		put_unaligned_le32(1, b + 4);
+		b[8] = 0;
+		if (zt_cmd(z, 0x044a, b, sizeof(b), 0x044b, 1000, NULL, 0, NULL))
+			break;
+	}
+	if (bad < 0)
+		dev_warn(&z->intf->dev, "calibration results not readable: %d\n", bad);
+	else if (bad)
+		dev_warn(&z->intf->dev,
+			 "radio calibration still failing, continuing with its results\n");
+	else if (try)
+		dev_info(&z->intf->dev, "radio calibrated after %d repeat(s)\n", try);
 	return 0;
 }
 
@@ -870,9 +972,67 @@ static int zt_write_blocks(struct zt_dev *z, u32 addr, const u8 *data, u32 len)
 	return 0;
 }
 
+/*
+ * Calibration fault in the vendor firmware: it resets the baseband (0x610de884)
+ * before each tone, and in some starts a few percent of the resets leave the
+ * receive path dead until the next one. The tone detector then reads I = Q = 0,
+ * which the firmware takes for the lowest power, so a search ends on a wrong
+ * value. zt_fw_fix[] repeats the reset and the reading. Source and details:
+ * firmware/detector-fix.S.
+ */
+#define ZT_FW_CRC	0xd8e70840	/* zt9612_fw.bin, 219076 bytes */
+#define ZT_FW_KEY	0xbe9c9aa9	/* the image is XORed with this word */
+#define ZT_FW_MAIN	(0x610d0000 - 0x4000)	/* run address of section offset 0 */
+#define ZT_FW_HOOK	0x610deb32
+#define ZT_FW_FIX	0x610f7f40
+
+static const u8 zt_fw_hook[] = { 0x6f, 0x90, 0xe1, 0x40 };	/* j ZT_FW_FIX */
+static const u8 zt_fw_fix[] = {
+	0xb7, 0x57, 0x00, 0x20, 0x03, 0xa5, 0x47, 0x94, 0x83, 0xa5, 0x87, 0x94,
+	0x03, 0xa6, 0xc7, 0x94, 0x83, 0xa6, 0x07, 0x95, 0x4d, 0x8d, 0x55, 0x8e,
+	0x12, 0x05, 0x12, 0x06, 0xb7, 0x87, 0x0f, 0x61, 0x11, 0xc1, 0x05, 0xea,
+	0x03, 0xa7, 0x47, 0xff, 0xc1, 0x46, 0x63, 0x74, 0xd7, 0x02, 0x03, 0xa6,
+	0x07, 0xff, 0x89, 0x66, 0x63, 0x7f, 0xd6, 0x00, 0x05, 0x07, 0x05, 0x06,
+	0x23, 0xaa, 0xe7, 0xfe, 0x23, 0xa8, 0xc7, 0xfe, 0x01, 0x45, 0xef, 0x60,
+	0xde, 0xb6, 0xef, 0x60, 0xbe, 0x8f, 0x6f, 0x60, 0x9e, 0xb8, 0x23, 0xaa,
+	0x07, 0xfe, 0x01, 0x45, 0x6f, 0x60, 0xde, 0xbc,
+};
+
+static void zt_fw_put(u8 *sec, u32 addr, const u8 *p, u32 n)
+{
+	u32 i, o = addr - ZT_FW_MAIN;
+
+	for (i = 0; i < n; i++)
+		sec[o + i] = p[i] ^ (u8)(ZT_FW_KEY >> (8 * ((o + i) & 3)));
+}
+
+/* A corrected copy of the image, NULL if it is not the known version */
+static u8 *zt_fw_fixed(struct zt_dev *z, const struct firmware *fw)
+{
+	u8 *d;
+
+	if (!fw_fix)
+		return NULL;
+	if ((crc32_le(~0, fw->data, fw->size) ^ ~0) != ZT_FW_CRC) {
+		dev_info(&z->intf->dev, "unknown firmware version, loading it unchanged\n");
+		return NULL;
+	}
+	d = kvmalloc(fw->size, GFP_KERNEL);
+	if (!d)
+		return NULL;
+	memcpy(d, fw->data, fw->size);
+	/* one section, its file offset in the first table entry */
+	zt_fw_put(d + get_unaligned_le32(d + 9 + 15), ZT_FW_HOOK, zt_fw_hook, sizeof(zt_fw_hook));
+	zt_fw_put(d + get_unaligned_le32(d + 9 + 15), ZT_FW_FIX, zt_fw_fix, sizeof(zt_fw_fix));
+	z->fw_fixed = true;
+	return d;
+}
+
 static int zt_boot(struct zt_dev *z)
 {
 	const struct firmware *fw, *st = NULL;
+	const u8 *img;
+	u8 *fixed = NULL;
 	u8 run[2 + 6 * 11];
 	u32 run_len = 0;
 	int ret, count, i;
@@ -893,6 +1053,9 @@ static int zt_boot(struct zt_dev *z)
 		ret = -EINVAL;
 		goto out;
 	}
+
+	fixed = zt_fw_fixed(z, fw);
+	img = fixed ? fixed : fw->data;
 
 	z->pl[0] = SUB_FW_START;
 	for (i = 0; i < 3; i++) {
@@ -921,7 +1084,7 @@ static int zt_boot(struct zt_dev *z)
 			ret = -EINVAL;
 			goto out;
 		}
-		ret = zt_write_blocks(z, addr, fw->data + foff, len);
+		ret = zt_write_blocks(z, addr, img + foff, len);
 		if (ret)
 			goto out;
 		put_unaligned_le32(addr, run + 2 + run_len * 11 + 0);
@@ -967,6 +1130,7 @@ static int zt_boot(struct zt_dev *z)
 		msleep(50);
 	}
 out:
+	kvfree(fixed);
 	release_firmware(fw);
 	return ret;
 }

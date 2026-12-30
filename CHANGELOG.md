@@ -18,6 +18,8 @@
 - Injected beacons were never transmitted: they went to the queue the firmware takes its beacon template from.
 - The firmware interface is recreated when the MAC address changes; it used to keep acknowledging the old one.
 
+- The radio calibration at start-up could end with wrong results, unnoticed. In some starts the firmware's baseband reset now and then leaves the receive path dead, and the zero reading counts as the best one. The driver corrects this in the image it downloads (`fw_fix`, source in `firmware/detector-fix.S`). It also checks the results and repeats the calibration, without a mode switch, when one still failed (`cal_retry`): one search (the RC code) can also fail on a single stray reading, and in a bad start it can fail every time. No effect of a failed calibration on reception has been measured.
+
 ### Added
 - Several interfaces on one adapter, all on one channel: up to two APs and one station. The kernel gives each its own MAC address; one you choose may differ from the adapter's only in bits 1 and 2 of the first byte. Tested: two APs with a client joining each, and two adapters that are AP and client to each other at once. The firmware's second beacon never reaches the air, so the driver sends that one, about 1 ms after the first.
 - Active monitor: the adapter acknowledges frames sent to the monitor interface's MAC. On Linux 6.12 mac80211 does not tune a lone active monitor: bring up a plain monitor first and set the channel on that one.

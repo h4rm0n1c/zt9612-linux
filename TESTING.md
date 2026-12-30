@@ -58,6 +58,19 @@ Two adapters, each in its own VM on kernel 6.12. These are single runs unless a 
 | Injection at OFDM, HT20/40 and VHT20/80 rates, up to two streams, received by the other adapter | Every frame heard at the requested rate, also with the rate changing on every frame |
 | Injection flood to an absent address, 20 s | No crash or kernel warning |
 
+#### Start-up calibration
+
+Each start calibrated six times in a row, two adapters. "Bad start": one in which the firmware's baseband reset left the receive path dead in more than one reading.
+
+| Firmware | Adapter | Calibrations | Failed |
+|---|---|---|---|
+| Unchanged | B | 30 | 3 |
+| Corrected by the driver, good starts | A and B | 84 | 1 |
+| Corrected by the driver, bad start (3105 readings repeated) | B | 6 | 0 |
+| Corrected by the driver, bad start (1828 readings repeated) | A | 6 | 5 |
+
+The five failures on adapter A, and the one in a good start, are all the RC search; the LO leakage results were complete in all 96. So the correction removes the empty results, but the RC search can still fail in a bad start, also after `cal_retry` repeats. Beacons heard from an access point did not differ clearly between failed and good calibrations. After the last starts, links on 2.4 and 5 GHz passed 40 of 40 pings in each direction.
+
 Client power saving was tried and removed: with the radio really asleep, the first connection after a firmware load was lost every time (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
 
 ### WPA3 (0.4.1)
