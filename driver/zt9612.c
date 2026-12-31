@@ -131,6 +131,7 @@ MODULE_PARM_DESC(rx_retry, "times to restart an adapter whose receiver often com
 struct zt_tim_req { u8 vif, set; u16 aid; };
 struct zt_rc_req { u8 vif, changed, bw, nss; };
 #define ZT_FW_STAS	10		/* firmware station table: sta_idx 0-9 */
+#define ZT_INJ_PEERS	6		/* of these, for injection: see zt_inj_find() */
 
 struct zt_txmeta;
 
@@ -257,10 +258,14 @@ struct zt_dev {
 	struct zt_tim_req	tim_q[16];
 	u8			tim_head, tim_tail;
 
-	/* injection at a set rate: the receiver as a firmware station, under lock */
-	u8			inj_mac[ETH_ALEN];
-	u16			inj_rate;	/* rate_config set for it */
-	u8			inj_sta;	/* its sta_idx, 0xff = none */
+	/* receivers of injected frames as firmware stations, under lock */
+	struct zt_inj {
+		u8		mac[ETH_ALEN] __aligned(2);
+		u16		rate;		/* rate_config set for it, 0 = none */
+		u8		sta;		/* its sta_idx, 0xff = unused */
+		bool		vht;
+		unsigned long	used;		/* jiffies */
+	}			inj[ZT_INJ_PEERS];
 
 	u16			no_cipher;	/* KEY_ADD ciphers this chip refused */
 
@@ -388,6 +393,12 @@ static u32 zt_rx_filter(unsigned int fif)
 		f |= NXMAC_ACCEPT_PS_POLL;
 	if (fif & FIF_PROBE_REQ)
 		f |= NXMAC_ACCEPT_PROBE_REQ | NXMAC_ACCEPT_ALL_BEACON;
+	/*
+	 * mac80211 sets FIF_PROBE_REQ only for a registered listener (hostapd).
+	 * Monitors set these two and expect probe requests as well.
+	 */
+	if (fif & (FIF_BCN_PRBRESP_PROMISC | FIF_OTHER_BSS))
+		f |= NXMAC_ACCEPT_PROBE_REQ;
 	/* Windows adds BA when the hw advertises AMPDU_AGGREGATION, which the
 	 * vendor driver always does; the vendor capture (0x15028688/698) has it.
 	 */
@@ -1489,6 +1500,7 @@ struct zt_txmeta {
 #define ZT_TXM_OK(skb)	(ZT_TXM(skb)->valid == ZT_TXM_MAGIC)
 #define ZT_TXF_HWKEY	BIT(0)
 #define ZT_TXF_AMPDU	BIT(1)
+#define ZT_TXF_PEER	BIT(2)	/* injected, unicast: see zt_inj_prepare() */
 #define ZT_TXF_NOACK	BIT(3)
 #define ZT_TXF_RATE	BIT(7)	/* injected: w18[15:0] = rate_config, see zt_inj_prepare() */
 #define ZT_TXF_NOCCK	BIT(6)
@@ -3214,28 +3226,69 @@ static void zt_v_rc_work(struct work_struct *w)
 }
 
 /*
- * Injection at a chosen rate. The TX descriptor has no rate field, and the
- * firmware sends a frame without a station at the lowest rate (0x610e8ea8). A
- * station's frames go at its fixed rate (RRM_CFG_RATE_INFO type 0, 0x610ebcc2),
- * so the receiver is registered on the monitor VIF and its rate set before the
- * frame is handed over. Frames the firmware still holds for that receiver take
- * the new rate too, and its retries may step down from the set rate.
+ * Receivers of injected frames, registered on the monitor VIF. Two reasons:
+ *
+ * Rate: the TX descriptor has no rate field, and the firmware sends a frame
+ * without a station at the lowest rate (0x610e8ea8). A station's frames go at its
+ * fixed rate (RRM_CFG_RATE_INFO type 0, 0x610ebcc2), set before the frame is handed
+ * over. Frames the firmware still holds for that receiver take the new rate too,
+ * and its retries may step down from the set rate.
+ *
+ * Block ACKs: an active monitor's MAC ACKs single frames from anyone, but answers
+ * an A-MPDU only from a station in its table (STA_ADD writes it through 0x26b000bc
+ * and 0x26b000c4). It also keeps each station's receive window until it is reset,
+ * which BA_ADD does (0x26b00054 bit 7). Without either the peer repeats whole
+ * A-MPDUs until it falls back to single frames.
  *
  * rate_config: mcs [3:0], VHT nss - 1 [6:4], bw [8:7], short GI [9] (non-HT:
  * long preamble [10]), format [13:11] (0 non-HT, 2 HT, 4 VHT).
  */
 #define ZT_RATE_FMT(r)	(((r) >> 11) & 7)
 
-static void zt_inj_drop(struct zt_dev *z)	/* z->lock held */
+static void zt_inj_drop(struct zt_dev *z, struct zt_inj *p)	/* z->lock held */
 {
-	u8 idx = z->inj_sta;
+	u8 idx = p->sta;
 
-	z->inj_sta = 0xff;
+	p->sta = 0xff;
 	if (idx < ZT_FW_STAS && zt_v_sta_del(z, idx))
 		dev_warn(&z->intf->dev, "injection: STA_DEL(%u) failed\n", idx);
 }
 
-static int zt_inj_add(struct zt_dev *z, const u8 *mac, bool vht)	/* z->lock held */
+static void zt_inj_drop_all(struct zt_dev *z)	/* z->lock held */
+{
+	int i;
+
+	for (i = 0; i < ZT_INJ_PEERS; i++)
+		zt_inj_drop(z, &z->inj[i]);
+}
+
+/*
+ * The receiver's entry, or the one to replace. Entry 0 serves all receivers without
+ * a block ACK agreement: deleting a station drops its frames, while several that do
+ * not answer would fill the firmware's queue, with up to 2 s for each frame. The
+ * others belong to peers with an agreement.
+ */
+static struct zt_inj *zt_inj_find(struct zt_dev *z, const u8 *mac, bool ba)
+{
+	struct zt_inj *old = &z->inj[1];
+	int i;
+
+	for (i = ba; i < ZT_INJ_PEERS; i++)
+		if (z->inj[i].sta != 0xff && ether_addr_equal(z->inj[i].mac, mac))
+			return &z->inj[i];
+	if (!ba)
+		return &z->inj[0];
+	for (i = 1; i < ZT_INJ_PEERS; i++) {
+		if (z->inj[i].sta == 0xff)
+			return &z->inj[i];
+		if (time_before(z->inj[i].used, old->used))
+			old = &z->inj[i];
+	}
+	return old;
+}
+
+/* z->lock held */
+static int zt_inj_add(struct zt_dev *z, struct zt_inj *e, const u8 *mac, bool vht)
 {
 	bool g5 = z->hw->conf.chandef.chan->band == NL80211_BAND_5GHZ;
 	u8 p[0x30] = {}, r[3] = { 0, 0, 0xff };
@@ -3263,9 +3316,10 @@ static int zt_inj_add(struct zt_dev *z, const u8 *mac, bool vht)	/* z->lock held
 		dev_warn(&z->intf->dev, "injection: STA_ADD ret %d status %u\n", ret, r[2]);
 		return -EIO;
 	}
-	z->inj_sta = r[0];
-	ether_addr_copy(z->inj_mac, mac);
-	z->inj_rate = 0;
+	e->sta = r[0];
+	ether_addr_copy(e->mac, mac);
+	e->rate = 0;
+	e->vht = vht;
 	return 0;
 }
 
@@ -3303,14 +3357,14 @@ static int zt_v_mem_write(struct zt_dev *z, u32 addr, const void *d, u8 n)
  */
 #define ZT_FW_STA(n)		(0x610fa8b8 + 156 * (n))
 
-static void zt_inj_apply(struct zt_dev *z)	/* z->lock held */
+static void zt_inj_apply(struct zt_dev *z, u8 sta)	/* z->lock held */
 {
 	u8 v[8], stale;
 	u16 n;
 	u32 rc;
 	int i;
 
-	if (zt_v_mem_read(z, ZT_FW_STA(z->inj_sta) + 56, v, 4))
+	if (zt_v_mem_read(z, ZT_FW_STA(sta) + 56, v, 4))
 		return;
 	rc = get_unaligned_le32(v);
 	if (rc < 0x61000000 || rc >= 0x61200000 || zt_v_mem_read(z, rc + 128, v, 8))
@@ -3324,10 +3378,10 @@ static void zt_inj_apply(struct zt_dev *z)	/* z->lock held */
 	for (i = 0; i < 4; i++)
 		put_unaligned_le16(n, v + 2 * i);
 	if (zt_v_mem_write(z, rc + 74, v, 8) ||
-	    zt_v_mem_read(z, ZT_FW_STA(z->inj_sta) + 66, &stale, 1))
+	    zt_v_mem_read(z, ZT_FW_STA(sta) + 66, &stale, 1))
 		return;
 	stale |= 1;
-	zt_v_mem_write(z, ZT_FW_STA(z->inj_sta) + 66, &stale, 1);
+	zt_v_mem_write(z, ZT_FW_STA(sta) + 66, &stale, 1);
 }
 
 /* .tx: the rate_config an injected frame asks for, 0 = none or the lowest rate */
@@ -3365,39 +3419,84 @@ static u16 zt_inj_rate(struct zt_dev *z, const struct sk_buff *skb,
 	return c | bw << 7 | (r->flags & IEEE80211_TX_RC_SHORT_GI ? BIT(9) : 0);
 }
 
+static int zt_v_ba_add(struct zt_dev *z, u8 sta, u8 type, u8 tid, u16 bufsz, u16 ssn, u8 *st);
+
+/* the ADDBA response that accepts an agreement with the monitor's own MAC */
+static bool zt_inj_is_ba(struct zt_dev *z, const struct sk_buff *skb)
+{
+	const struct ieee80211_mgmt *g = (const void *)skb->data;
+
+	return ieee80211_is_action(g->frame_control) &&
+	       skb->len >= offsetofend(struct ieee80211_mgmt, u.action.u.addba_resp.timeout) &&
+	       g->u.action.category == WLAN_CATEGORY_BACK &&
+	       g->u.action.u.addba_resp.action_code == WLAN_ACTION_ADDBA_RESP &&
+	       !g->u.action.u.addba_resp.status &&
+	       ether_addr_equal(g->sa, z->mon_vif->addr);
+}
+
+/* the peer will send A-MPDUs from a new starting number */
+static void zt_inj_ba(struct zt_dev *z, const struct sk_buff *skb, u8 sta)
+{
+	const struct ieee80211_mgmt *g = (const void *)skb->data;
+	u16 cap = le16_to_cpu(g->u.action.u.addba_resp.capab);
+	u8 st = 0xff;
+
+	if (zt_v_ba_add(z, sta, 1, (cap & IEEE80211_ADDBA_PARAM_TID_MASK) >> 2,
+			(cap & IEEE80211_ADDBA_PARAM_BUF_SIZE_MASK) >> 6, 0, &st) || st)
+		dev_warn(&z->intf->dev, "injection: BA_ADD status %u\n", st);
+}
+
 /* tx_work, before the descriptor is built: receiver and rate into the firmware */
 static void zt_inj_prepare(struct zt_dev *z, struct sk_buff *skb)
 {
 	const struct ieee80211_hdr *h = (const void *)skb->data;
 	struct zt_txmeta *m = ZT_TXM(skb);
-	bool vht, known;
+	struct zt_inj *p;
+	bool vht, known, ba;
 	u8 b[13] = {};
-	u16 rate;
+	u16 rate = 0;
 
-	if (!ZT_TXM_OK(skb) || !(m->fl & ZT_TXF_RATE))
+	if (!ZT_TXM_OK(skb) || !(m->fl & ZT_TXF_PEER))
 		return;
-	rate = m->w18 & 0xffff;
-	m->w18 &= 0xffff0000;
-	m->fl &= ~ZT_TXF_RATE;
+	if (m->fl & ZT_TXF_RATE) {
+		rate = m->w18 & 0xffff;
+		m->w18 &= 0xffff0000;
+	}
+	m->fl &= ~(ZT_TXF_RATE | ZT_TXF_PEER);
 	vht = ZT_RATE_FMT(rate) == 4;
 
 	mutex_lock(&z->lock);
 	if (!READ_ONCE(z->alive) || z->mon_inst == 0xff ||
 	    !z->hw->conf.chandef.chan)
 		goto out;
-	known = z->inj_sta < ZT_FW_STAS && ether_addr_equal(z->inj_mac, h->addr1);
-	if (known && z->inj_rate == rate) {
-		m->sta = z->inj_sta;
+	ba = zt_inj_is_ba(z, skb);
+	if (!rate && !ba)
+		goto out;
+	p = zt_inj_find(z, h->addr1, ba);
+	known = p->sta != 0xff && ether_addr_equal(p->mac, h->addr1);
+	p->used = jiffies;
+	if (known && (!rate || p->rate == rate)) {
+		if (rate)
+			m->sta = p->sta;
+		if (ba)
+			zt_inj_ba(z, skb, p->sta);
 		goto out;
 	}
 	zt_v_txe_flush(z);		/* what is collected goes at the old rate */
+	/* one entry for each address */
+	if (!known && ba && z->inj[0].sta != 0xff && ether_addr_equal(z->inj[0].mac, h->addr1))
+		zt_inj_drop(z, &z->inj[0]);
 	/* a VHT station takes no HT rate (0x610e7d5a) */
-	if (!known || (z->inj_rate && vht != (ZT_RATE_FMT(z->inj_rate) == 4))) {
-		zt_inj_drop(z);
-		if (zt_inj_add(z, h->addr1, vht))
+	if (!known || (rate && vht != p->vht)) {
+		zt_inj_drop(z, p);
+		if (zt_inj_add(z, p, h->addr1, vht))
 			goto out;
 	}
-	b[2] = z->inj_sta;
+	if (ba)
+		zt_inj_ba(z, skb, p->sta);
+	if (!rate)
+		goto out;
+	b[2] = p->sta;
 	b[6] = ZT_RATE_FMT(rate);
 	b[7] = rate & 0xf;
 	b[8] = (rate >> 7) & 3;
@@ -3409,12 +3508,12 @@ static void zt_inj_prepare(struct zt_dev *z, struct sk_buff *skb)
 	}
 	if (zt_v_msg(z, 0x0500, b, sizeof(b), true, NULL, 0, NULL)) {
 		dev_warn(&z->intf->dev, "injection: no CFM for the rate\n");
-		zt_inj_drop(z);
+		zt_inj_drop(z, p);
 		goto out;
 	}
-	zt_inj_apply(z);
-	z->inj_rate = rate;
-	m->sta = z->inj_sta;
+	zt_inj_apply(z, p->sta);
+	p->rate = rate;
+	m->sta = p->sta;
 out:
 	mutex_unlock(&z->lock);
 }
@@ -3489,7 +3588,7 @@ static int zt_mac_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *v
 	 * replaces mac80211's plain one, which receives without a VIF too.
 	 */
 	if (type == 4 && z->mon_inst != 0xff) {
-		zt_inj_drop(z);
+		zt_inj_drop_all(z);
 		if (zt_cmd_fifo(z, 0x0008, &z->mon_inst, 1, 0x0009, 1000))
 			dev_warn(&z->intf->dev, "MM_REMOVE_IF(%u): no CFM\n", z->mon_inst);
 		zt_vif(z->mon_vif)->vif_idx = 0xff;
@@ -3548,7 +3647,7 @@ static void zt_mac_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vi
 		return;
 	}
 	if (zt_vif(vif)->vif_idx == z->mon_inst) {
-		zt_inj_drop(z);
+		zt_inj_drop_all(z);
 		WRITE_ONCE(z->mon_inst, 0xff);
 	}
 	if (zt_cmd_fifo(z, 0x0008, &zt_vif(vif)->vif_idx, 1, 0x0009, 1000))
@@ -3829,8 +3928,12 @@ static void zt_v_tx_meta(struct zt_dev *z, struct ieee80211_sta *sta, struct sk_
 		m.fl |= ZT_TXF_NOCCK;
 	m.w18 = (sta && zt_sta(sta)->valid && sta->deflink.vht_cap.vht_supported) ?
 		(u32)zt_sta(sta)->paid_gid << 16 : 0x003f0000;
-	if (m.sta == 0xff) {
+	if (m.sta == 0xff && (info->flags & IEEE80211_TX_CTL_INJECTED) &&
+	    READ_ONCE(z->mon_inst) != 0xff && skb->len >= 24 &&
+	    !is_multicast_ether_addr(((const struct ieee80211_hdr *)skb->data)->addr1)) {
 		u16 rate = zt_inj_rate(z, skb, info);
+
+		m.fl |= ZT_TXF_PEER;
 
 		if (rate) {
 			m.fl |= ZT_TXF_RATE;
@@ -5568,7 +5671,8 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	spin_lock_init(&z->ba_lock);
 	INIT_WORK(&z->tim_work, zt_v_tim_work);
 	INIT_WORK(&z->rc_work, zt_v_rc_work);
-	z->inj_sta = 0xff;
+	for (i = 0; i < ZT_INJ_PEERS; i++)
+		z->inj[i].sta = 0xff;
 	z->mon_inst = 0xff;
 	z->fw_bcn_vif = 0xff;
 	spin_lock_init(&z->tim_lock);

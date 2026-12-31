@@ -26,6 +26,8 @@ The numbered entries below 0.4.0 (up to r62) are the original development log, k
 ### Added
 - Several interfaces on one adapter, all on one channel: up to two APs and one station. The kernel gives each its own MAC address; one you choose may differ from the adapter's only in bits 1 and 2 of the first byte. Tested: two APs with a client joining each, and two adapters that are AP and client to each other at once. The firmware's second beacon never reaches the air, so the driver sends that one, about 1 ms after the first.
 - Active monitor: the adapter acknowledges frames sent to the monitor interface's MAC. On Linux 6.12 mac80211 does not tune a lone active monitor: bring up a plain monitor first and set the channel on that one.
+- Active monitor: A-MPDUs sent to it get block ACKs. The chip answers them only for a station in the firmware's table, so the driver registers a peer there, and resets its receive window, when user space sends the ADDBA response that accepts the agreement (up to five peers). Without this a peer repeated its frames, some more than eight times, and its rate could fall to MCS 0. Tested on 2.4 GHz at 20 MHz with one client.
+- Monitor mode receives probe requests.
 - Injected unicast frames report whether they were acknowledged.
 - Injection at the requested rate (OFDM, HT, VHT; 20/40/80 MHz) on a monitor-only adapter. The firmware would use a new rate only from the second frame on; the driver applies it at once. Checked over the air with the rate changing on every frame.
 

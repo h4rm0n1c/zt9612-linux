@@ -13,7 +13,7 @@ This page describes the current source, which has changes made after 0.4.2: see 
 | Station (managed) | 2.4 GHz (14 channels) and 5 GHz (25 channels); WPA2-PSK and WPA3-SAE with management frame protection (802.11w) |
 | Access point | Works with hostapd, including WPA3-SAE and WPA2/WPA3 transition mode. The firmware transmits beacons from the template, and the host releases buffered broadcast/multicast each beacon interval. Channel switching (`hostapd_cli chan_switch`) works, and clients follow. |
 | Several interfaces | Up to two access points and one station on one adapter, all on the same channel. See [Several interfaces](#several-interfaces). |
-| Monitor | Radiotap frequency, signal and rate. Control frames (ACK/RTS/CTS/BA) are included. Unicast frames can be injected at a chosen OFDM, HT or VHT rate, and report whether they were acknowledged. An active monitor also acknowledges frames sent to its own MAC. |
+| Monitor | Radiotap frequency, signal and rate. Control frames (ACK/RTS/CTS/BA) are included. Unicast frames can be injected at a chosen OFDM, HT or VHT rate, and report whether they were acknowledged. An active monitor also acknowledges frames sent to its own MAC, A-MPDUs included. |
 | PHY | 802.11n/ac/ax, up to 80 MHz, 2x2 (HT40 SGI LDPC STBC, VHT80 MCS0-9, HE MCS0-11) |
 | Crypto | CCMP-128 and CCMP-256 run in hardware. GCMP-128/256 keys are offered to the firmware, which this MAC refuses, so mac80211 handles GCMP in software. WEP, TKIP and BIP are software, and so is CCMP for protected management frames (the firmware has no BIP engine). |
 | TX | The firmware picks the rates (`HAS_RATE_CONTROL`). A-MPDU with BA sessions. Packed asynchronous TX, up to 8 frames per USB transfer. |
