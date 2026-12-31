@@ -98,6 +98,7 @@ There are eight parameters. Their defaults give the normal behaviour. See [PARAM
 | `rx_urbs` | 384 | Bulk-IN reads kept in flight (8 to 384, about 16 KB each) |
 | `fw_fix` | 1 | Correct a calibration fault in the vendor firmware while loading it (known version only) |
 | `cal_retry` | 2 | Times to repeat the radio calibration if it failed at start-up (about 7 s each) |
+| `rx_retry` | 3 | Times to restart the adapter if its receiver comes up dead at start-up (about 22 s each; needs the mode switch again) |
 | `msg_trace` | 0 | Log each firmware message sent (diagnostics; key bytes never logged) |
 
 ## Compatibility

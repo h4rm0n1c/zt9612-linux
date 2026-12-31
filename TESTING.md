@@ -90,6 +90,30 @@ The repeated calibration takes about 17 s, only in a bad start. About 1 start in
 
 Beacons heard from an access point did not differ clearly between failed and good calibrations. After a forced careful calibration, links on 2.4 and 5 GHz passed 40 of 40 pings in each direction.
 
+#### Dead receiver
+
+Channel changes in a loop (channels 1, 11, 6, 36), two adapters, every start a new firmware load. "Deaf": both chains deliver zero samples only. "Affected start": one with deaf changes or resets by the driver.
+
+| Driver | Adapter | Starts | Affected | Channel changes | Deaf |
+|---|---|---|---|---|---|
+| Without the receiver check | A | 18 | 1 | about 16400 | 1 |
+| Without the receiver check | B | 18 | 4 | about 14800 | 555 |
+| With it | A | 12 | 1 | 15628 | 1 |
+| With it | B | 12 | 2 | 15048 | 0 |
+
+In an affected start of adapter B, 16 to 20% of the changes left it deaf without the check. With it the driver made 704 resets in two such starts. Six times the receiver was dead just after the check, or died within 100 ms; in every start beacons arrived at the end. What brings a dead receiver back, 15 tries each: waiting 1 s 0, setting the same channel 0, a reset pulse 12, idle and back 12, another channel and back 11. The one dead receiver of adapter A ignored 40 pulses and came back with the next channel change, so the driver now also uses idle and back.
+
+Whether a start is affected is settled when the firmware is loaded: on one affected start, 3 radio restarts and 6 more with a new clock lock all stayed affected. 100 loads of each adapter, 100 switch-ons each, with the two adapters swapped between two USB ports half way:
+
+| Adapter | Port 1 | Port 2 | Affected loads |
+|---|---|---|---|
+| A | 0 of 40 | 1 of 60 | 1 of 100 |
+| B | 5 of 60 | 3 of 40 | 8 of 100 |
+
+None of 1108 clock, power and always-on registers differed between affected and good loads. On a link, two affected starts lost 22 to 100% of pings in one direction or more (one of them with the resets: up to 55%); good starts lost none. The driver therefore restarts the adapter when 40 switch-ons at start-up show one failure. With two failures simulated, both adapters came back after two restarts and registered.
+
+114 starts with that driver: it found 7 affected loads (6 on adapter B, 1 on A) and restarted the adapter each time, once twice in a row. None of the starts it accepted after a restart had a dead receiver in 200 further switch-ons. Two other starts of adapter A needed four resets each in those 200. Afterwards links on 2.4 and 5 GHz passed 40 of 40 pings in each direction.
+
 Client power saving was tried and removed: with the radio really asleep, the first connection after a firmware load was lost every time (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md)).
 
 ### WPA3 (0.4.1)

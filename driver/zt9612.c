@@ -98,6 +98,9 @@ MODULE_PARM_DESC(fw_fix, "correct the firmware's calibration fault in the image 
 static int cal_retry = 2;
 module_param(cal_retry, int, 0444);
 MODULE_PARM_DESC(cal_retry, "repeat the radio calibration up to this many times when it failed at start-up, 0..5 (default 2; about 7 s each)");
+static int rx_retry = 3;
+module_param(rx_retry, int, 0444);
+MODULE_PARM_DESC(rx_retry, "times to restart an adapter whose receiver often comes up dead, 0..10 (default 3; it comes back in CD-ROM mode and needs the mode switch)");
 
 /* scanning */
 #define T_RX_DATA0	0x0000		/* RX frames, 48-byte descriptor */
@@ -173,6 +176,12 @@ struct zt_dev {
 	struct delayed_work	hb_work;
 	unsigned long		last_hb;
 	u32			hb_seq;
+
+	/* a receiver that came up dead, see zt_rx_check() */
+	struct delayed_work	rx_watch;
+	unsigned long		rx_seen;	/* frames received at the last look */
+	u32			rx_revived;	/* resets it took to get it back */
+	bool			rx_checking;	/* zt_rx_check() is at work, under lock */
 
 
 	/* MM_SET_FILTER value, rwnx_send_set_filter formula */
@@ -637,7 +646,7 @@ static int zt_kfifo_recv(struct zt_dev *z, u16 *type, int *len, int timeout_ms)
 		if (!r)
 			return 0;
 		if (r == -EAGAIN)
-			msleep(2);
+			usleep_range(100, 300);	/* a CFM takes well under 1 ms */
 	}
 	return -ETIMEDOUT;
 }
@@ -657,6 +666,9 @@ static void zt_kfifo_flush(struct zt_dev *z)
 	if (n)
 		dev_dbg(&z->intf->dev, "ipc: dropped %d stale frame(s)\n", n);
 }
+
+static bool zt_msg_idles(u16 id);
+static void zt_rx_check(struct zt_dev *z);
 
 static int zt_cmd_fifo(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 		       int want_cfm, int timeout_ms)
@@ -692,8 +704,11 @@ static int zt_cmd_fifo(struct zt_dev *z, u16 id, const u8 *params, u16 plen,
 			continue;
 		if (type != T_IPC || len < 8)
 			continue;
-		if (get_unaligned_le16(z->rx + 8) == (u16)want_cfm)
-			return 0;
+		if (get_unaligned_le16(z->rx + 8) != (u16)want_cfm)
+			continue;
+		if (zt_msg_idles(id))
+			zt_rx_check(z);
+		return 0;
 	}
 	dev_warn(&z->intf->dev, "scan: timeout waiting for cfm %#06x\n", want_cfm);
 	return -ETIMEDOUT;
@@ -750,10 +765,156 @@ static int zt_cmd_fifo_resp(struct zt_dev *z, u16 id, const u8 *params, u16 plen
 				memcpy(resp, z->rx + 16, rl);
 			*resp_len = rl;
 		}
+		if (zt_msg_idles(id))
+			zt_rx_check(z);
 		return 0;
 	}
 	dev_warn(&z->intf->dev, "sta: timeout waiting for cfm %#06x\n", want_cfm);
 	return -ETIMEDOUT;
+}
+
+#define ZT_FW_PLL_TEMP	0x610f8368	/* s32, temperature at the last PLL lock */
+
+static int zt_init_mem_write32(struct zt_dev *z, u32 addr, u32 v)
+{
+	u8 b[12];			/* the firmware takes at most 16 data bytes */
+
+	put_unaligned_le32(addr, b);
+	put_unaligned_le32(4, b + 4);
+	put_unaligned_le32(v, b + 8);
+	return zt_cmd(z, 0x044a, b, sizeof(b), 0x044b, 1000, NULL, 0, NULL);
+}
+
+/*
+ * The receiver is off while the MAC is idle, and now and then it is dead when it
+ * comes on again: both chains deliver only zero samples and nothing is received,
+ * not even noise, although the firmware answers as usual. In some starts that is
+ * one time in five, in most it is never. Such a receiver stays dead until the
+ * next reset, so reset it (the pulse of the firmware's own 0x610ef068) until
+ * there are samples. One dead receiver ignored 20 pulses and came back with the
+ * next channel change, so every fourth time take the MAC to idle and back.
+ */
+#define ZT_REG_RX_IQ0	0x20001360	/* the sample now at the input, chain 0 */
+#define ZT_REG_RX_IQ1	0x20001660	/* chain 1 */
+#define ZT_REG_RX_RESET	0x26940018
+#define ZT_REG_MAC_STATE 0x26b00038	/* [3:0]: 0 idle, 2 doze, 3 active */
+
+static int zt_reg_read(struct zt_dev *z, u32 addr, u32 *v)
+{
+	u8 b[4], resp[16];
+	u16 rl = 0;
+	int ret;
+
+	put_unaligned_le32(addr, b);
+	ret = zt_cmd_fifo_resp(z, 0x0440, b, sizeof(b), 0x0441, 200, resp, sizeof(resp), &rl);
+	if (ret)
+		return ret;
+	if (rl < 9 || resp[0])		/* { u8 status; u32 len; u32 value } */
+		return -EIO;
+	*v = get_unaligned_le32(resp + 5);
+	return 0;
+}
+
+static int zt_reg_write(struct zt_dev *z, u32 addr, u32 v)
+{
+	u8 b[12];
+
+	put_unaligned_le32(addr, b);
+	put_unaligned_le32(4, b + 4);
+	put_unaligned_le32(v, b + 8);
+	return zt_cmd_fifo(z, 0x0442, b, sizeof(b), 0x0443, 200);
+}
+
+/* 1: samples, or the receiver is off; 0: dead; < 0: no answer. Call with z->lock. */
+static int zt_rx_alive(struct zt_dev *z)
+{
+	u32 v;
+	int i, ret;
+
+	/* several looks: transmitting also stops the samples, for some ms at most */
+	for (i = 0; i < 6; i++) {
+		if (i)
+			usleep_range(1000, 1500);
+		ret = zt_reg_read(z, ZT_REG_RX_IQ0, &v);
+		if (!ret && !v)
+			ret = zt_reg_read(z, ZT_REG_RX_IQ1, &v);
+		if (ret)
+			return ret;
+		if (v)
+			return 1;
+		ret = zt_reg_read(z, ZT_REG_MAC_STATE, &v);
+		if (ret)
+			return ret;
+		if ((v & 0xf) != 3)
+			return 1;
+	}
+	return 0;
+}
+
+static void zt_rx_check(struct zt_dev *z)
+{
+	static const u8 on = 0, idle = 1;
+	int i, ret;
+
+	if (z->rx_checking)		/* called from its own SET_IDLE below */
+		return;
+	z->rx_checking = true;
+	for (i = 1; i <= 20; i++) {
+		if (zt_rx_alive(z))
+			goto out;
+		if (!z->rx_revived++)
+			dev_info(&z->intf->dev, "the receiver came up dead, resetting it\n");
+		if (i % 4) {
+			ret = zt_reg_write(z, ZT_REG_RX_RESET, 0x11);
+			if (!ret)
+				ret = zt_reg_write(z, ZT_REG_RX_RESET, 0);
+		} else {
+			zt_cmd_fifo(z, 0x0022, &idle, 1, 0x0023, 1000);
+			ret = zt_cmd_fifo(z, 0x0022, &on, 1, 0x0023, 1000);
+		}
+		if (ret)
+			goto out;
+	}
+	if (!zt_rx_alive(z))
+		dev_warn_ratelimited(&z->intf->dev, "the receiver stays dead\n");
+out:
+	z->rx_checking = false;
+}
+
+/* The messages for which the firmware takes the MAC to idle and back (0x610da206) */
+static bool zt_msg_idles(u16 id)
+{
+	switch (id) {
+	case 0x0006: case 0x0008: case 0x000e: case 0x0010: case 0x0012: case 0x0014:
+	case 0x0016: case 0x0018: case 0x001c: case 0x001e: case 0x0020:
+	case 0x0022:	/* SET_IDLE itself */
+	case 0x0028: case 0x002e:
+		return true;
+	}
+	return false;
+}
+
+/*
+ * The firmware also resets the receiver by itself (handler of a PHY error,
+ * 0x610ef216), and some messages are not waited for: look again whenever no
+ * frame has arrived for a while.
+ */
+#define ZT_RX_WATCH	(HZ / 4)
+
+static void zt_rx_watch(struct work_struct *w)
+{
+	struct zt_dev *z = container_of(to_delayed_work(w), struct zt_dev, rx_watch);
+	unsigned long seen = READ_ONCE(z->rx_type_cnt[0]) + READ_ONCE(z->rx_type_cnt[1]);
+
+	if (!READ_ONCE(z->alive) || !READ_ONCE(z->mac_started))
+		return;
+	if (seen == z->rx_seen && !(z->hw->conf.flags & IEEE80211_CONF_IDLE)) {
+		mutex_lock(&z->lock);
+		zt_rx_check(z);
+		mutex_unlock(&z->lock);
+	}
+	z->rx_seen = seen;
+	schedule_delayed_work(&z->rx_watch, ZT_RX_WATCH);
 }
 
 static int zt_run_init_once(struct zt_dev *z)
@@ -802,6 +963,15 @@ static int zt_run_init_once(struct zt_dev *z)
 		eth_random_addr(z->mac);
 		dev_warn(&z->intf->dev, "no MAC from fw, using random %pM\n", z->mac);
 	}
+
+	/*
+	 * MM_START locks the baseband PLL again only when the temperature is more
+	 * than 19 degrees away from the last one, 40 after a download. At 50 or so
+	 * it keeps the lock of the boot loader, and now and then reception is then
+	 * 11..15 dB weaker until the next download. Always have it lock again.
+	 */
+	if (z->fw_fixed)
+		zt_init_mem_write32(z, ZT_FW_PLL_TEMP, 1000);
 
 	dev_dbg(&z->intf->dev, "MM_START_REQ (rf init, waiting ~6.5s, longer when calibrating carefully)\n");
 	ret = zt_cmd(z, 0x0002, zeros13, sizeof(zeros13), 0x0003, 60000, NULL, 0, NULL);
@@ -882,16 +1052,6 @@ static int zt_cal_failed(struct zt_dev *z)
 	return zero || rc == ZT_CAL_RC_NONE;
 }
 
-static int zt_init_mem_write32(struct zt_dev *z, u32 addr, u32 v)
-{
-	u8 b[12];			/* the firmware takes at most 16 data bytes */
-
-	put_unaligned_le32(addr, b);
-	put_unaligned_le32(4, b + 4);
-	put_unaligned_le32(v, b + 8);
-	return zt_cmd(z, 0x044a, b, sizeof(b), 0x044b, 1000, NULL, 0, NULL);
-}
-
 /* have the next MM_START run the PHY/RF init and the calibration again */
 static int zt_cal_rearm(struct zt_dev *z)
 {
@@ -942,6 +1102,91 @@ static int zt_run_init(struct zt_dev *z)
 	else if (try)
 		dev_info(&z->intf->dev, "radio calibrated after %d repeat(s)\n", try);
 	return 0;
+}
+
+/*
+ * Whether the receiver now and then comes up dead (zt_rx_check) is settled when
+ * the firmware is loaded: in some starts it is one time in five to ten, in the
+ * others never, and nothing short of a new load changes it. Resetting the
+ * receiver each time keeps such a start going, but frames are lost. So try it
+ * out before registering, and restart the chip if it fails once.
+ */
+#define ZT_RX_TRIES	40		/* misses a rate of 1 in 10 in 1.5% */
+#define ZT_REG_CHIP_RESET 0x2001c408
+
+static DEFINE_MUTEX(zt_rx_lock);
+static struct { u8 mac[ETH_ALEN] __aligned(2); u8 n; } zt_rx_restarts[8];	/* survives the replug */
+
+/* the number of dead switch-ons, ends at the first; the MAC is idle again after it */
+static int zt_rx_trial(struct zt_dev *z)
+{
+	static const u8 on = 0, idle = 1;
+	int i, dead = 0;
+
+	mutex_lock(&z->lock);
+	z->rx_checking = true;		/* do not repair it here */
+	for (i = 0; i < ZT_RX_TRIES && !dead; i++) {
+		if (zt_cmd_fifo(z, 0x0022, &on, 1, 0x0023, 1000))
+			break;
+		dead = !zt_rx_alive(z);
+		if (zt_cmd_fifo(z, 0x0022, &idle, 1, 0x0023, 1000))
+			break;
+	}
+	z->rx_checking = false;
+	mutex_unlock(&z->lock);
+	dev_dbg(&z->intf->dev, "receiver switched on %d times, dead %d\n", i, dead);
+	return dead;
+}
+
+/* true: the chip was restarted and leaves the bus, give up this probe */
+static bool zt_rx_restart(struct zt_dev *z)
+{
+	int max = clamp(rx_retry, 0, 10), i, k = -1, n;
+	bool dead;
+
+	if (!max)
+		return false;
+	dead = zt_rx_trial(z);
+	mutex_lock(&zt_rx_lock);
+	for (i = 0; i < ARRAY_SIZE(zt_rx_restarts); i++) {
+		if (zt_rx_restarts[i].n && ether_addr_equal(zt_rx_restarts[i].mac, z->mac)) {
+			k = i;
+			break;
+		}
+		if (k < 0 && !zt_rx_restarts[i].n)
+			k = i;
+	}
+	n = k < 0 ? max : zt_rx_restarts[k].n;	/* no room: do not risk an endless loop */
+	if (k >= 0) {
+		zt_rx_restarts[k].n = dead && n < max ? n + 1 : 0;
+		ether_addr_copy(zt_rx_restarts[k].mac, z->mac);
+	}
+	mutex_unlock(&zt_rx_lock);
+
+	if (!dead) {
+		if (n && k >= 0)
+			dev_info(&z->intf->dev, "receiver good after %d restart(s)\n", n);
+		return false;
+	}
+	if (n >= max) {
+		dev_warn(&z->intf->dev,
+			 "the receiver still comes up dead at times, continuing; frames may be lost\n");
+		return false;
+	}
+	dev_info(&z->intf->dev,
+		 "the receiver comes up dead at times, restarting the adapter (%d/%d); it returns in CD-ROM mode\n",
+		 n + 1, max);
+	mutex_lock(&z->lock);
+	{
+		u8 b[12];
+
+		put_unaligned_le32(ZT_REG_CHIP_RESET, b);
+		put_unaligned_le32(4, b + 4);
+		put_unaligned_le32(1, b + 8);
+		i = zt_cmd_fifo(z, 0x0442, b, sizeof(b), -1, 0);
+	}
+	mutex_unlock(&z->lock);
+	return !i;
 }
 
 /* ------------------------------------------------------------------ firmware download */
@@ -2334,6 +2579,7 @@ static void zt_dbg_init(struct zt_dev *z)
 	debugfs_create_file("ipc_hist", 0600, zt_dbg_root, z, &zt_dbg_hist_fops);
 	debugfs_create_u32("ackrep_cnt", 0400, zt_dbg_root, &z->ackrep_cnt);
 	debugfs_create_u32("bcn_cnt", 0400, zt_dbg_root, &z->bcn_cnt);
+	debugfs_create_u32("rx_revived", 0400, zt_dbg_root, &z->rx_revived);
 	debugfs_create_ulong("tx_frames", 0400, zt_dbg_root, &z->tx_frames);
 	/* mac80211 wake_tx_queue calls */
 	debugfs_create_ulong("txq_wakes", 0400, zt_dbg_root, &z->txq_wakes);
@@ -2606,6 +2852,7 @@ static int zt_mac_start(struct ieee80211_hw *hw)
 	 * when the interface is down.
 	 */
 	WRITE_ONCE(z->mac_started, true);
+	schedule_delayed_work(&z->rx_watch, ZT_RX_WATCH);
 	dev_dbg(&z->intf->dev, "mac80211: start\n");
 	return 0;
 }
@@ -2615,6 +2862,7 @@ static void zt_mac_stop(struct ieee80211_hw *hw, bool suspend)
 	struct zt_dev *z = zt_from_hw(hw);
 
 	WRITE_ONCE(z->mac_started, false);	/* no RX injection from here on */
+	cancel_delayed_work_sync(&z->rx_watch);
 	{	/* host-id frames whose ACK report will never come now */
 		struct sk_buff *q;
 		unsigned long fl;
@@ -5314,6 +5562,7 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	init_completion(&z->rx_done);
 	z->alive = true;		/* USB I/O allowed from here on */
 	INIT_DELAYED_WORK(&z->hb_work, zt_hb_work);
+	INIT_DELAYED_WORK(&z->rx_watch, zt_rx_watch);
 	INIT_WORK(&z->tx_work, zt_tx_work);
 	INIT_WORK(&z->ba_work, zt_v_ba_work);
 	spin_lock_init(&z->ba_lock);
@@ -5396,6 +5645,11 @@ static int zt_probe(struct usb_interface *intf, const struct usb_device_id *id)
 		goto err_kfifo;
 	}
 	schedule_delayed_work(&z->hb_work, msecs_to_jiffies(HB_INTERVAL_MS));
+
+	if (zt_rx_restart(z)) {
+		ret = -ENODEV;
+		goto err_kfifo;
+	}
 
 #ifdef ZT9612_DEBUG
 	z->misc_id = ida_alloc(&zt_misc_ida, GFP_KERNEL);
