@@ -2,9 +2,9 @@
 
 [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-blue.svg)](LICENSE)
 
-This is an out-of-tree mac80211 driver for the ZT9612U / ACEV100 USB adapter. The adapter first shows up as a CD-ROM (`350b:f179`). After the mode switch it is `350b:9612`, the Wi-Fi device this driver binds to. Version 0.4.2.
+This is an out-of-tree mac80211 driver for the ZT9612U / ACEV100 USB adapter. The adapter first shows up as a CD-ROM (`350b:f179`). After the mode switch it is `350b:9612`, the Wi-Fi device this driver binds to. Version 0.5.0.
 
-This page describes the current source, which has changes made after 0.4.2: see `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 

@@ -6018,7 +6018,7 @@ module_usb_driver(zt_driver);
 MODULE_AUTHOR("Spkicn <Spkicn@users.noreply.github.com>");
 MODULE_AUTHOR("h4rm0n1c <5162945+h4rm0n1c@users.noreply.github.com>");
 MODULE_DESCRIPTION("ZTOP ZT9612U (ACEV100) USB Wi-Fi 6 driver");
-MODULE_VERSION("0.4.2");
+MODULE_VERSION("0.5.0");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("zt9612_fw.bin");
 MODULE_FIRMWARE("zt9612_settings.bin");

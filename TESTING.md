@@ -1,11 +1,11 @@
 # Testing
 
-This page describes how 0.4.0, 0.4.1, 0.4.2 and the unreleased changes were tested, and what was not tested. Every number here comes from a test log.
+This page describes how 0.4.0, 0.4.1, 0.4.2 and 0.5.0 were tested, and what was not tested. Every number here comes from a test log.
 
 ## Test setup
 
 - **Hardware:** two ZT9612U adapters on one Linux host (kernel 6.12), USB 2.0 hub ports.
-- **Isolation:** each adapter is passed through to its own QEMU virtual machine. Each VM runs the host's 6.12 kernel and a minimal busybox userland (hostapd, wpa_supplicant, iw). The driver is never loaded into the host kernel.
+- **Isolation:** each adapter is passed through to its own QEMU virtual machine. Each VM runs the host's 6.12 kernel and a minimal busybox userland (hostapd, wpa_supplicant, iw). The driver is not loaded into the host kernel, except for the bridge test of 0.5.0.
 - **Cold start on every run:** each run stops both VMs. Without the driver's heartbeat, the firmware watchdog resets each adapter back to CD mode within 5 s. The next boot then does the whole start-up from scratch: mode switch, firmware download, firmware boot and radio calibration. No run reuses state from the one before.
 - **Pass criteria for one run:**
   - the AP reports the station as authorized 20 s after the station starts;
@@ -39,7 +39,7 @@ Frames injected as fast as possible to an address that does not exist, each adap
 
 After it, one run each of WPA2 on 2.4 GHz, WPA2 on 5 GHz and WPA3-SAE on 5 GHz between the two adapters: 60 of 60 pings each. The cold-boot series below were not repeated for 0.4.2.
 
-### Unreleased changes
+### Changes in 0.5.0
 
 Two adapters, each in its own VM on kernel 6.12. These are single runs unless a count is given, not a cold-boot series.
 
@@ -57,6 +57,22 @@ Two adapters, each in its own VM on kernel 6.12. These are single runs unless a 
 | TCP with ACK sampling on and off, alternating | No consistent difference: 30-46 Mbit/s with it, 44-45 without |
 | Injection at OFDM, HT20/40 and VHT20/80 rates, up to two streams, received by the other adapter | Every frame heard at the requested rate, also with the rate changing on every frame |
 | Injection flood to an absent address, 20 s | No crash or kernel warning |
+
+#### Block ACK requests
+
+Injected from an active or ordinary monitor interface, after an agreement was set up. Before the change none of 420 requests between the two adapters was answered.
+
+| Peer | Requests | Answered |
+|---|---|---|
+| 802.11n access point, 2.4 GHz | 78 | 78 |
+| 802.11n access point, 5 GHz, 40 MHz | 29 | 29 |
+| 802.11ac access point, 5 GHz, 80 MHz | 29 | 29 |
+| Second adapter, one of four frames left out | 48 | 48, all with the right bitmap |
+| Address that does not exist | 30 | 0; each sent three times |
+
+As a station on the same access points: 9 joins, 1800 frames sent in A-MPDUs after each, no failed frame.
+
+One adapter as the radio of an emulated access point (active monitor, WPA2, 2.4 GHz), driver in the host kernel, the other as its client: 122 scans in 30 s with two 1400-byte ping streams running, all finished, 2942 of 3000 pings answered. Not tested: requests that mac80211 sends itself.
 
 #### Start-up calibration
 
