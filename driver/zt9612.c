@@ -1325,6 +1325,20 @@ static void zt_fw_put(u8 *sec, u32 addr, const u8 *p, u32 n)
 		sec[o + i] = p[i] ^ (u8)(ZT_FW_KEY >> (8 * ((o + i) & 3)));
 }
 
+/*
+ * firmware/reply-queue.S: the confirmation of a single frame calls a function that
+ * only returns (0x610d3d28); now it empties the second receive queue.
+ */
+#define ZT_FW_REPLY	0x610f7f00	/* unused padding too */
+#define ZT_FW_REPLY_CALL 0x610d3d28
+
+static const u8 zt_fw_reply[] = {
+	0x41, 0x11, 0x06, 0xc6, 0xef, 0x60, 0x9f, 0xb5, 0xef, 0xf0, 0x1d, 0xe7,
+	0xef, 0x60, 0x1f, 0xb3, 0xb2, 0x40, 0x41, 0x01, 0x82, 0x80,
+};
+
+static const u8 zt_fw_reply_call[] = { 0xef, 0x40, 0x82, 0x1d };
+
 /* A corrected copy of the image, NULL if it is not the known version */
 static u8 *zt_fw_fixed(struct zt_dev *z, const struct firmware *fw)
 {
@@ -1348,6 +1362,8 @@ static u8 *zt_fw_fixed(struct zt_dev *z, const struct firmware *fw)
 	zt_fw_put(sec, ZT_FW_MEDIAN, zt_fw_median, sizeof(zt_fw_median));
 	for (i = 0; i < ARRAY_SIZE(zt_fw_rc); i++)
 		zt_fw_put(sec, zt_fw_rc[i].addr, zt_fw_rc[i].jal, sizeof(zt_fw_rc[i].jal));
+	zt_fw_put(sec, ZT_FW_REPLY, zt_fw_reply, sizeof(zt_fw_reply));
+	zt_fw_put(sec, ZT_FW_REPLY_CALL, zt_fw_reply_call, sizeof(zt_fw_reply_call));
 	z->fw_fixed = true;
 	return d;
 }
@@ -1641,6 +1657,7 @@ static void zt_v_fill_desc(u8 *d, const struct zt_txmeta *m, const u8 *f, u16 fl
 	d[11] = cls & 0x1f;
 	put_unaligned_le16((m->fl & ZT_TXF_AMPDU) ? 0x40 : 0, d + 12);
 	put_unaligned_le16(flen >= 24 ? (get_unaligned_le16(f + 22) >> 4) & 0xfff : 0, d + 14);
+	/* the answer to wait for: none or an ACK, bits 10:9 of the MAC's control word */
 	put_unaligned_le32((m->fl & ZT_TXF_NOACK) ? 0 : 0x200, d + 20);
 	put_unaligned_le32(m->w18, d + 24);
 #ifdef ZT9612_DEBUG
@@ -3323,10 +3340,10 @@ static int zt_inj_add(struct zt_dev *z, struct zt_inj *e, const u8 *mac, bool vh
 	return 0;
 }
 
-/* z->lock held; n <= 16 */
+/* z->lock held; n <= 40 */
 static int zt_v_mem_read(struct zt_dev *z, u32 addr, void *d, u8 n)
 {
-	u8 b[8], r[5 + 16];		/* CFM { u8 0; le32 len; data } */
+	u8 b[8], r[5 + 40];		/* CFM { u8 0; le32 len; data } */
 	u16 rl = 0;
 	int ret;
 
@@ -3887,6 +3904,12 @@ static void zt_v_ack_report(struct zt_dev *z, const u8 *p, int len)
 	}
 }
 
+/* A block ack request that zt_tx_bar() sends */
+static bool zt_is_bar(struct zt_dev *z, const struct sk_buff *skb)
+{
+	return z->fw_fixed && skb->len >= 20 && (skb->data[0] & 0xfc) == 0x84;
+}
+
 /* .tx: FUN_140008ec8 metadata, kept in the skb until the descriptor is built */
 static void zt_v_tx_meta(struct zt_dev *z, struct ieee80211_sta *sta, struct sk_buff *skb)
 {
@@ -3958,7 +3981,7 @@ static void zt_v_tx_meta(struct zt_dev *z, struct ieee80211_sta *sta, struct sk_
 			m.fl &= ~ZT_TXF_AMPDU;
 			WRITE_ONCE(zt_sta(sta)->ack_when, jiffies);
 		}
-	} else if (!(m.fl & (ZT_TXF_NOACK | ZT_TXF_AMPDU)) && ack_rep) {
+	} else if (!(m.fl & (ZT_TXF_NOACK | ZT_TXF_AMPDU)) && ack_rep && !zt_is_bar(z, skb)) {
 		bool data = (fc & 0x0c) == 0x08 && !(fc & 0x40);
 
 		if ((info->flags & IEEE80211_TX_CTL_INJECTED) ||
@@ -4263,6 +4286,112 @@ static void zt_tx_one_sync(struct zt_dev *z, struct ieee80211_hw *hw, struct sk_
 	zt_tx_report_status(z, hw, skb, legacy);
 }
 
+/*
+ * Block ack requests.
+ *
+ * The MAC receives block acks into a second queue (0x26b081d8), which the firmware
+ * keeps to itself. Nor is there a useful way to have it wait for the answer: set to
+ * "ACK" (0x200) the MAC does not take a block ack for one, set to "compressed
+ * block ack" (0x600) it repeats an unanswered request some 380 times. So send it
+ * without waiting for an answer, look for the block ack in the queue, pass it up,
+ * and repeat the request here.
+ *
+ * An entry is a receive header; +16 points to a payload descriptor whose +8 and
+ * +12 are the first and last byte of the frame, FCS included. The next entry
+ * follows the frame (0x610d7e50); less than 84 bytes before the end the queue
+ * starts over (0x610d7db4).
+ */
+#define ZT_REPLY_START	0x210730a0
+#define ZT_REPLY_END	0x21073390
+#define ZT_REPLY_WPTR	0x26b081e4	/* bit 31 toggles on each lap */
+#define ZT_REPLY_HDR	84
+#define ZT_REPLY_MAGIC	0xbaadf00d
+#define ZT_BAR_TRIES	3
+#define ZT_BAR_WAIT	15		/* ms, for each try */
+
+static bool zt_reply_addr(u32 a, u32 n)
+{
+	return a >= ZT_REPLY_START && a <= ZT_REPLY_END - n && !(a & 3);
+}
+
+/* z->lock held. Look through the entries from *pos to the write pointer */
+static bool zt_bar_reply(struct zt_dev *z, const u8 *bar, u32 *pos)
+{
+	u8 b[8 + 48 + 28] = "WLAN", v[16], *ba = b + 56;
+	u32 w, desc, first, last;
+	int i;
+
+	if (zt_reg_read(z, ZT_REPLY_WPTR, &w))
+		return false;
+	w &= ~BIT(31);
+	for (i = 0; i < 4 && *pos != w; i++) {
+		if (ZT_REPLY_END - *pos < ZT_REPLY_HDR)
+			*pos = ZT_REPLY_START;
+		if (!zt_reply_addr(*pos, ZT_REPLY_HDR) || zt_v_mem_read(z, *pos + 8, v, 12) ||
+		    get_unaligned_le32(v) != ZT_REPLY_MAGIC)
+			break;
+		desc = get_unaligned_le32(v + 8);
+		if (!zt_reply_addr(desc, 16) || zt_v_mem_read(z, desc + 8, v, 8))
+			break;
+		first = get_unaligned_le32(v);
+		last = get_unaligned_le32(v + 4);
+		if (!zt_reply_addr(first, 4) || last < first || last >= ZT_REPLY_END)
+			break;
+		if (last - first + 1 == 28 + FCS_LEN && !zt_v_mem_read(z, first, ba, 28) &&
+		    (ba[0] & 0xfc) == 0x94 && ether_addr_equal_unaligned(ba + 4, bar + 10) &&
+		    ether_addr_equal_unaligned(ba + 10, bar + 4)) {
+			/* header +36 on is what the firmware uploads as descriptor */
+			if (!zt_v_mem_read(z, *pos + 36, b + 8, 40) &&
+			    READ_ONCE(z->mac_started)) {
+				put_unaligned_le16(48 + 28, b + 4);
+				put_unaligned_le16(T_RX_DATA0, b + 6);
+				zt_rx_inject(z, b, sizeof(b));
+			}
+			return true;
+		}
+		*pos = (last & ~3) + 4;
+	}
+	*pos = w;
+	return false;
+}
+
+static void zt_tx_bar(struct zt_dev *z, struct sk_buff *skb)
+{
+	struct zt_txmeta *m = ZT_TXM(skb);
+	bool found = false;
+	int try, ret = 0;
+	u32 pos = 0;
+
+	m->fl |= ZT_TXF_NOACK;
+	for (try = 0; try < ZT_BAR_TRIES && !found && !ret; try++) {
+		unsigned long end;
+
+		mutex_lock(&z->lock);
+		ret = zt_reg_read(z, ZT_REPLY_WPTR, &pos);
+		pos &= ~BIT(31);
+		if (!ret)
+			ret = zt_v_tx_skb(z, skb);
+		mutex_unlock(&z->lock);
+		end = jiffies + msecs_to_jiffies(ZT_BAR_WAIT);
+		while (!ret && !found && READ_ONCE(z->alive)) {
+			bool over = time_after(jiffies, end);
+
+			usleep_range(200, 400);
+			mutex_lock(&z->lock);
+			found = zt_bar_reply(z, skb->data, &pos);
+			mutex_unlock(&z->lock);
+			if (over)
+				break;
+		}
+	}
+	if (ret) {
+		z->tx_dropped++;
+		zt_v_free(z, z->hw, skb);
+		return;
+	}
+	zt_v_status(z->hw, skb, found, false);
+}
+
 static void zt_tx_work(struct work_struct *w)
 {
 	struct zt_dev *z = container_of(w, struct zt_dev, tx_work);
@@ -4274,6 +4403,12 @@ static void zt_tx_work(struct work_struct *w)
 		/* 1) frames queued by .tx */
 		while ((skb = skb_dequeue(&z->txq))) {
 			zt_inj_prepare(z, skb);
+			if (ZT_TXM_OK(skb) && zt_is_bar(z, skb) &&
+			    !(ZT_TXM(skb)->fl & ZT_TXF_NOACK)) {
+				zt_v_txe_flush_l(z);	/* the frames it asks about */
+				zt_tx_bar(z, skb);
+				continue;
+			}
 			zt_tx_one(z, z->hw, skb, true);
 		}
 

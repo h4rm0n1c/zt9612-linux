@@ -47,7 +47,7 @@ Other ZTOP models (`350b:9101`, `350b:9611`, ...) are not supported. See [suppor
 
 ## Firmware
 
-This repository ships nothing made by the vendor. The driver adds a small correction of its own to the firmware as it loads it ([firmware/detector-fix.S](firmware/detector-fix.S)); the file on disk is not changed, and `fw_fix=0` turns it off. The adapter carries its firmware on the CD-ROM it presents before the mode switch.
+This repository ships nothing made by the vendor. The driver adds small corrections of its own to the firmware as it loads it ([firmware/detector-fix.S](firmware/detector-fix.S), [firmware/reply-queue.S](firmware/reply-queue.S)); the file on disk is not changed, and `fw_fix=0` turns it off. The adapter carries its firmware on the CD-ROM it presents before the mode switch.
 
 [scripts/zt9612-fwcutter.py](scripts/zt9612-fwcutter.py) gets the firmware from that disc:
 
@@ -96,7 +96,7 @@ There are nine parameters. Their defaults give the normal behaviour. See [PARAME
 | `survey` | 1 | Channel survey from the firmware reports (`iw survey dump`, ACS) |
 | `hw_gcmp` | 1 | Offer GCMP-128/256 and CCMP-256 keys to the firmware before falling back to software |
 | `rx_urbs` | 384 | Bulk-IN reads kept in flight (8 to 384, about 16 KB each) |
-| `fw_fix` | 1 | Correct a calibration fault in the vendor firmware while loading it (known version only) |
+| `fw_fix` | 1 | Correct a calibration fault and the handling of block ACKs in the vendor firmware while loading it (known version only) |
 | `cal_retry` | 2 | Times to repeat the radio calibration if it failed at start-up (about 7 s each) |
 | `rx_retry` | 3 | Times to restart the adapter if its receiver comes up dead at start-up (about 22 s each; needs the mode switch again) |
 | `msg_trace` | 0 | Log each firmware message sent (diagnostics; key bytes never logged) |
