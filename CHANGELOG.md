@@ -1,9 +1,8 @@
 # Changelog
 
-本文件记录所有值得注意的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+Notable changes, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follow [Semantic Versioning](https://semver.org/).
 
-> 说明：`0.x` 阶段用于表达驱动能力里程碑（M1/M2/M3），而不是"可用的产品版本"。
+The numbered entries below 0.4.0 (up to r62) are the original development log, kept in Chinese as written.
 
 ## [Unreleased]
 
@@ -32,8 +31,6 @@
 
 ### Not supported
 - Client power saving. The firmware dozes but does not wake for beacons, and the link is lost within 3 seconds. The Windows driver leaves it off too.
-
-> 下一个里程碑的候选清单见下面的 Planned；公开侧路线图以本节与 README「路线图」为准。
 
 ## [0.4.2] - 2026-12-30
 

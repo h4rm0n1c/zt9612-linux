@@ -87,7 +87,7 @@ Then run hostapd or wpa_supplicant on each interface as usual. The limits come f
 
 ## Module parameters
 
-There are eight parameters. Their defaults give the normal behaviour. See [PARAMETERS.md](PARAMETERS.md).
+There are nine parameters. Their defaults give the normal behaviour. See [PARAMETERS.md](PARAMETERS.md).
 
 | Parameter | Default | Purpose |
 |---|---|---|
